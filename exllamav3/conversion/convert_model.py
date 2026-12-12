@@ -339,12 +339,9 @@ def prepare(args) -> (dict, dict, bool, str):
             print(" !! Warning: with --recipe, --hq only applies to MTP layers")
 
     in_args = { "work_dir": args.work_dir }
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
-    if args.resume and saved is None:
-=======
     if args.resume:
         recover_checkpoint(args.work_dir)
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
+    if args.resume and saved is None:
         in_args = load_dict("args.json", in_args)
         in_args["work_dir"] = args.work_dir
 
@@ -452,13 +449,8 @@ def prepare(args) -> (dict, dict, bool, str):
     in_args["max_module"] = args.max_module
 
     if args.resume:
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         job_state = saved["job"] if saved is not None else load_dict("ckpt/job.json", in_args)
         print(f" -- Resuming existing job")
-=======
-        job_state = load_dict("ckpt/job.json", in_args)
-        print(" -- Resuming existing job")
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
     else:
         print(" -- Creating new job")
         job_state = {
@@ -788,7 +780,6 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
     if isinstance(capture_H, Hessians): capture_H.plan(groups)
 
     for group in groups:
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         with group_lease(capture_H, group):
             try:
                 if len(group) > 1:
@@ -833,52 +824,6 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                         out_sensitivity = out_sens.get(linear.key),
                         out_hessian_diag = out_hess.get(linear.key)
                     )
-=======
-        if len(group) > 1:
-            quant_args_list = [
-                make_quant_args(
-                    args,
-                    idx,
-                    strategy[l.key],
-                    *_tile_split_devices(l.weights_numel(), devices, device_ratios),
-                    out_sensitivity = out_sens.get(l.key),
-                    out_hessian_diag = out_hess.get(l.key),
-                    key = l.key,
-                ) for l in group]
-            with Timer() as t:
-                proxy_errs = convert_exl3_group(
-                    group,
-                    [capture_H[l.qmap] for l in group],
-                    quant_args_list,
-                    progress_str = f" -- <step>: {group_label(group)}",
-                )
-                for linear in group:
-                    assert isinstance(linear.inner, LinearEXL3)
-                    if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
-            time_str = f"  [{t.interval / len(group):4.2f} s]"
-            for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
-                print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
-            malloc_trim()
-            continue
-
-        linear = group[0]
-        if strategy[linear.key] == 16:
-            print(
-                f" -- Unquantized: {linear.key:{config.stc.max_key_len() + 6}}"
-                f"  bpw: {16:5.2f}",
-                flush = True
-            )
-        else:
-            quant_args = make_quant_args(
-                args,
-                idx,
-                strategy[linear.key],
-                *_tile_split_devices(linear.weights_numel(), devices, device_ratios),
-                out_sensitivity = out_sens.get(linear.key),
-                out_hessian_diag = out_hess.get(linear.key),
-                key = linear.key,
-            )
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
                     with Timer() as t:
                         sr = os.path.join(args["work_dir"], f"images/{linear.key}.reg.jpg") \
@@ -965,7 +910,6 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
             work_numel = sum(l.weights_numel() for g in dev_groups for l in g)
 
             for group in dev_groups:
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                 if worker_stop.is_set(): return
                 with group_lease(capture_H, group):
                     try:
@@ -1005,59 +949,15 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                             save_reg = False,
                             override_swap_device = device_idx
                         )
-=======
-                if len(group) > 1:
-                    quant_args_list = [
-                        make_quant_args(
-                            args, idx, strategy[l.key], [device_idx],
-                            out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key), key = l.key)
-                        for l in group
-                    ]
-                    proxy_errs = convert_exl3_group(
-                        group,
-                        [capture_H[l.qmap] for l in group],
-                        quant_args_list,
-                    )
-                    for linear, quant_args_local, proxy_err in zip(group, quant_args_list, proxy_errs):
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
                         assert isinstance(linear.inner, LinearEXL3)
                         if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
 
                         print_quantized_linear(config, linear, quant_args_local, proxy_err)
                         with progress_lock:
                             curr_progress += 1
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                         malloc_trim()
                     finally:
                         H_data_ = quant_args = quant_args_local = quant_args_list = None
-=======
-                    # The originals the group consumed are freed, but the host heap only hands them back
-                    # from its top: return what can be returned now rather than at the end of the module
-                    malloc_trim()
-                    continue
-
-                linear = group[0]
-                quant_args_local = make_quant_args(
-                    args, idx, strategy[linear.key], [device_idx],
-                    out_sensitivity = out_sens.get(linear.key), out_hessian_diag = out_hess.get(linear.key),
-                    key = linear.key)
-
-                H_data_, quant_args_local["H_out"] = get_H_data(args, linear, capture_H, state)
-                proxy_err = linear.convert_exl3(
-                    H_data_,
-                    quant_args = quant_args_local,
-                    verbose = args["verbose"],
-                    save_reg = False,
-                    override_swap_device = device_idx
-                )
-                assert isinstance(linear.inner, LinearEXL3)
-                if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
-
-                print_quantized_linear(config, linear, quant_args_local, proxy_err)
-                with progress_lock:
-                    curr_progress += 1
-                malloc_trim()
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
             # The device is idle from here until the slowest thread finishes; its measured speed
             # steers the next module's split
@@ -1078,15 +978,10 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
             while any(t.is_alive() for t in threads) and not errors:
                 progress.update(curr_progress)
                 time.sleep(0.1)
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
     except KeyboardInterrupt as e:
         worker_stop.set()
         for t in threads: t.join()
         raise
-=======
-    except KeyboardInterrupt:
-        abort_workers()
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
     for t in threads: t.join()
     if errors:
@@ -1201,13 +1096,9 @@ def run_row_workers(title, num_rows, workers, progress_count):
                 time.sleep(0.05)
             progress.update(progress_count[0])
     except KeyboardInterrupt:
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         worker_stop.set()
         for t in threads: t.join()
         raise
-=======
-        abort_workers()
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
     for t in threads:
         t.join()
     if errors:
@@ -1566,12 +1457,7 @@ def advance_state_parallel(
                         with lock:
                             bad_rows.add(i)
                         print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                     advance_output(state, i, rs, params, put_preserve)
-=======
-                    state[i] = store_state(rs)
-                    put_preserve(i, params)
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
                 ref = ref_states.get(i) if i < num_ref_states else None
                 if ref is not None and have_linears and not row_bad:
                     if isinstance(ref, disk_runtime.Reference): ref = ref.read()
@@ -1837,32 +1723,20 @@ def main(args, job_state):
         state = None
         bad_rows = set()
 
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
     if disk and state is not None: state.configure(model.modules)
 
     # Every pass over a module starts from what the last pass over the previous module preserved
     def get_preserve(si, params_):
         if disk: return
         preserve = quant_preserves[si].get(idx - 1, {})
-=======
-    # Every pass over a module starts from what the last pass over the previous step's module preserved. A step
-    # is one entry of the conversion schedule below; the layer instance of the step rides along here, since
-    # every calibration forward fetches its preserve first
-    def get_preserve(si, params_):
-        preserve = quant_preserves[si].get(step - 1, {})
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
         params_.update(preserve)
         params_["quant_preserve"] = dict(preserve)
         if instance:
             params_["layer_instance"] = instance
 
     def put_preserve(si, params_):
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         if disk: return
         quant_preserves[si] = {idx - 1: quant_preserves[si].get(idx - 1, {}), idx: params_["quant_preserve"]}
-=======
-        quant_preserves[si] = {step - 1: quant_preserves[si].get(step - 1, {}), step: params_["quant_preserve"]}
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
     # With multiple devices, run the capture and state-advance forward passes with calibration rows split
     # across replicas of the current module, one per device. Calibration rows are independent and the H proxy
@@ -2127,7 +2001,6 @@ def main(args, job_state):
             capture_H = None
             config.stc.close()
 
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         # Save layer tensors to working directory
         clear_temp_files(args)
         if disk:
@@ -2136,20 +2009,6 @@ def main(args, job_state):
             os.replace(os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors.partial"),
                        os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors"))
         else:
-=======
-        if capture_step:
-            # Nothing quantized on this visit: the state advances through the loaded, unquantized module
-            final_bpw = None
-            free_mem()
-            advance_replicas, calib_devices = None, [module.device]
-            if parallel_calib and not module.caps.get("prefer_cpu"):
-                advance_replicas, calib_devices = load_parallel_calib_modules(
-                    replica_models, idx, devices, None, need_bytes = _weight_bytes(module))
-            config.stc.close()
-        else:
-            # Save layer tensors to working directory
-            clear_temp_files(args)
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
             save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
 
             # Output final bpw for layer
@@ -2226,12 +2085,7 @@ def main(args, job_state):
                             if not torch.isfinite(rs).all().item():
                                 bad_rows.add(i)
                                 print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                             advance_output(state, i, rs, params, put_preserve)
-=======
-                            state[i] = store_state(rs)
-                            put_preserve(i, params)
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
                         ref = ref_states.get(i) if i < num_ref_states else None
                         if ref is not None and len(linears) and i not in bad_rows:
                             if isinstance(ref, disk_runtime.Reference): ref = ref.read()
@@ -2271,7 +2125,6 @@ def main(args, job_state):
         if not module.caps.get("retain_during_quant"):
             module.unload()
 
-<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         # Checkpoint
         job_state["next_module_idx"] = idx + 1
         if disk and can_resume_quant:
@@ -2280,11 +2133,6 @@ def main(args, job_state):
             inventory[module.key] = disk_runtime.file_identity(path)
             disk_runtime.checkpoint(disk_root, args, job_state, state, inventory, snapshot_schedule())
         if not disk and can_resume_quant and \
-=======
-        # Checkpoint (next_module_idx counts schedule steps)
-        job_state["next_module_idx"] = step + 1
-        if can_resume_quant and \
->>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
             time.time() > last_checkpoint_time + args["checkpoint_interval"] and \
             (args.get("last_checkpoint_index", -1) < 0 or idx <= args["last_checkpoint_index"]):
             print(" -- Saving checkpoint")
