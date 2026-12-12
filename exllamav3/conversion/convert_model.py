@@ -1819,9 +1819,6 @@ def main(args, job_state):
             finally:
                 if defer:
                     module.config.stc.end_deferred_load()
-            import os as _os2
-            if _os2.environ.get("EXL3_TRACE_MODULES"):
-                print(f"TRACE loaded {module.key} emb={getattr(module, 'embedding', 'n/a') is None}", flush = True)
             for m in module:
                 if m.used_alt_key and not slicing:
                     print(f"     - Cloned {m.key} from {m.alt_key}")
@@ -1999,8 +1996,6 @@ def main(args, job_state):
                     q_tensors.update(m.get_tensors())
 
             # Unload module
-            if _os2.environ.get("EXL3_TRACE_MODULES"):
-                print(f"TRACE pre-unload {module.key} emb={getattr(module, 'embedding', 'n/a') is None}", flush = True)
             if not module.caps.get("retain_during_quant"):
                 module.unload()
             capture_H = None
@@ -2087,9 +2082,6 @@ def main(args, job_state):
                             row_input = state[i]
                         if i < num_ref_states or idx < len(model.modules) - 1:
                             if not isinstance(state, Rows): get_preserve(i, params)
-                            import os as _os
-                            if _os.environ.get("EXL3_TRACE_MODULES"):
-                                print(f"TRACE fwd {module.key} state={type(state).__name__} emb={getattr(module, 'embedding', 'n/a') is None}", flush = True)
                             rs = module.forward(row_input, params)
                             if not torch.isfinite(rs).all().item():
                                 bad_rows.add(i)
