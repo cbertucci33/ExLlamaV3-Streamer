@@ -2016,30 +2016,30 @@ def main(args, job_state):
         else:
             save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
 
-            # Output final bpw for layer
-            num_bytes = dsize(q_tensors)
-            num_bits = num_bytes * 8
-            final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
+        # Output final bpw for layer
+        num_bytes = dsize(q_tensors)
+        num_bits = num_bytes * 8
+        final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
 
-            # Reload module from memory. The quantizer's per-device workspaces are done with: release them so the
-            # state-advance replicas find the room (they are rebuilt when the next module quantizes)
-            get_temp_buffers.cache_clear()
-            free_mem()
-            config.stc.set_new_tensors(q_tensors)
-            module.load(
-                torch.device("cpu") if module.caps.get("prefer_cpu") else device,
-                source = q_tensors,
-                keep_source_weights = True
-            )
-            advance_replicas, calib_devices = None, [module.device]
-            if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
-                advance_replicas, calib_devices = load_parallel_calib_modules(
-                    replica_models, idx, devices, None, source = q_tensors, need_bytes = _weight_bytes(module, q_tensors))
-            config.stc.set_new_tensors(None)
-            del q_tensors
+        # Reload module from memory, in both storage modes: the state advance below runs the
+        # module, and the quantize pass unloaded it. The quantizer's per-device workspaces are
+        # done with: release them so the state-advance replicas find the room
+        get_temp_buffers.cache_clear()
+        free_mem()
+        config.stc.set_new_tensors(q_tensors)
+        module.load(
+            torch.device("cpu") if module.caps.get("prefer_cpu") else device,
+            source = q_tensors,
+            keep_source_weights = True
+        )
+        advance_replicas, calib_devices = None, [module.device]
+        if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
+            advance_replicas, calib_devices = load_parallel_calib_modules(
+                replica_models, idx, devices, None, source = q_tensors, need_bytes = _weight_bytes(module, q_tensors))
+        config.stc.set_new_tensors(None)
+        del q_tensors
 
         # Advance state (unquantized modules never load replicas: keep the names defined)
-        advance_replicas, calib_devices = None, [module.device]
         error = 0
         cos_error = 0
         sqnr_ = 0
@@ -2236,7 +2236,7 @@ def main(args, job_state):
 
             # Unload current module
             module.unload()
-            del q_tensors
+        del q_tensors
 
     if mtp_model:
         quantize_side_model(mtp_model, "MTP")
