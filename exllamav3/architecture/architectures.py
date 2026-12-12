@@ -7,6 +7,7 @@ from .decilm import DeciLMModel
 from .deepseek_v3 import DeepseekV3Model
 from .deepseek_v4 import DeepseekV4Model
 from .deepseek_v41 import DeepseekV41Model
+from .nex_n3 import NexN3Model
 from .dflash import DFlashModel
 from .dflash2 import DFlash2Model
 from .dflash_laguna import DFlashLagunaModel
@@ -83,6 +84,7 @@ ARCHITECTURES = {
         DeepseekV3Model,
         DeepseekV4Model,
         DeepseekV41Model,
+        NexN3Model,
         DFlashModel,
         DFlash2Model,
         DFlashLagunaModel,

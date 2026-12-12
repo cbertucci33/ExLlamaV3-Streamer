@@ -264,6 +264,10 @@ class DeepseekV4Model(Model):
             **extra,
         )
 
+    def router_type(self, is_hash: bool) -> str:
+        """Router used by MoE layers; architectures that score differently override this"""
+        return "sqrtsp_hash" if is_hash else "sqrtsp"
+
     def make_mlp(self, idx: int, key: str) -> BlockSparseMLP:
         config = self.config
         is_hash = idx < config.num_hash_layers
@@ -286,7 +290,7 @@ class DeepseekV4Model(Model):
             out_dtype = torch.float,
             activation_fn = "silu",
             act_limit = config.swiglu_limit,
-            router_type = "sqrtsp_hash" if is_hash else "sqrtsp",
+            router_type = self.router_type(is_hash),
             routed_scaling_factor = config.routed_scaling_factor,
             shared_experts = GatedMLP(
                 config = config,

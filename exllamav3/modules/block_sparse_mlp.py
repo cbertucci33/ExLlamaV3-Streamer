@@ -22,6 +22,7 @@ from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
     routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
+    routing_softmax_bias,
 )
 
 # Row capacity of the fused MoE kernel's per-group temp buffers (experts with more assigned
@@ -80,7 +81,7 @@ _moe_shared_coop = os.environ.get("EXL3_MOE_SHARED_COOP", "1") != "0"
 # broadcast from the output rank: two collectives per MoE layer per token fewer. Every router in
 # use is on those paths except the grouped DS3 router (n_group > 1, Ling 3.x), which is still
 # torch-composed (fp32 logits) and keeps the broadcast
-_replicated_router_types = ("std", "std_bias", "dots", "sqrtsp", "sqrtsp_hash")
+_replicated_router_types = ("std", "std_bias", "dots", "sqrtsp", "sqrtsp_hash", "softmax_bias")
 _routing_check_stats = {}
 
 def _routing_check_compare(key, local_sel, local_w, sel, w):
@@ -468,6 +469,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             case "dots": self.routing_fn = routing_dots
             case "sqrtsp": self.routing_fn = routing_sqrtsp
             case "sqrtsp_hash": self.routing_fn = routing_sqrtsp_hash
+            case "softmax_bias": self.routing_fn = routing_softmax_bias
             case _: raise ValueError(f"Unknown router type {router_type}")
 
         self.tp_reduce = False
