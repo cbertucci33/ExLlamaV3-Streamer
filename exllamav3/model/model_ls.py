@@ -4,6 +4,7 @@ import os
 import torch
 
 from ..modules.attn import prepare_for_attn
+from ..modules.hyperconnections import hc_flush
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.memory import (
     set_memory_fraction_reserve,
@@ -30,6 +31,24 @@ def _unload_keep_pinned(module):
     finally:
         for i, m in keep:
             module.modules.insert(i, m)
+
+
+def _autosplit_tap_counts(export_state_layers) -> dict[int, int]:
+    """
+    Collapse layer tap specs (int layer indices or (layer_idx, instance) pairs for looped models)
+    into per-layer export counts. Autosplit runs each module once (instance 0), so any tapped
+    instance keys on layer_idx and extra tapped passes on the same layer add matching copies.
+    """
+    counts: dict[int, int] = {}
+    if not export_state_layers:
+        return counts
+    seen = set()
+    for entry in export_state_layers:
+        pair = entry if isinstance(entry, tuple) else (entry, 0)
+        if pair not in seen:
+            seen.add(pair)
+            counts[pair[0]] = counts.get(pair[0], 0) + 1
+    return counts
 
 
 class Model_LSMixin(ABC):
@@ -119,9 +138,10 @@ class Model_LSMixin(ABC):
         max_batch_size: int,
         cache_weakrefs: dict,
         autosplit_no_forward: bool,
-        export_state_layers: set[int] | None = None,
+        export_state_layers: set[int | tuple[int, int]] | None = None,
         attached_modules: dict[int, list] | None = None,
         attn_device: torch.device | str | int | None = None,
+        export_state_norm_keys: set[str] | None = None,
     ):
         current_device_i = 0
         backup_shape, backup_dtype = self.default_load_shape_dtype(max_chunk_size)
@@ -132,10 +152,16 @@ class Model_LSMixin(ABC):
         # The measuring forwards below exist to observe VRAM allocation; modules with CPU-side
         # compute (CPU-offloaded experts) can skip the host work when they see this flag
         params["autosplit_measure"] = True
-        # Layers a draft model taps: their exported states accumulate in params over the measuring
-        # forwards, so each stays allocated on its device as it does through a real forward
-        if export_state_layers:
-            params["export_state_layers"] = set(export_state_layers)
+        # Layers and final norms a draft model taps: their exported states accumulate in params over
+        # the measuring forwards, so each stays allocated on its device as it does through a real
+        # forward. Looped targets tap (layer_idx, instance) pairs; autosplit runs each module once at
+        # instance 0, so map every tapped instance onto layer_idx and retain extra copies if a layer
+        # is tapped on more than one pass
+        tap_counts = _autosplit_tap_counts(export_state_layers)
+        if tap_counts:
+            params["export_state_layers"] = set(tap_counts)
+        if export_state_norm_keys:
+            params["export_state_norm_keys"] = set(export_state_norm_keys)
         # Modules of a drafter that loads alongside (Model.load_gen), keyed by the module here they
         # follow onto its device. They take their share of the device's budget right after it, and
         # go with it when it moves on
@@ -265,6 +291,7 @@ class Model_LSMixin(ABC):
                             backup_dtype = dummy_state.dtype
 
                         num_exports = len(params.get("export_states") or [])
+                        prev_gr_export_next = params.get("_gr_export_next")
 
                         # Load module
                         defer = module.can_defer_load()
@@ -338,6 +365,12 @@ class Model_LSMixin(ABC):
                                     tags = ", ".join(f"{t} {n >> 20} MiB" for t, n in new_statics[:6] if n >= (1 << 20))
                                     print(f" !! autosplit: {module.key} left {resident >> 20} MiB resident during its "
                                           f"measuring forward (budgeted as transient too)" + (f": {tags}" if tags else ""))
+
+                                extra_taps = tap_counts.get(getattr(module, "layer_idx", None), 0) - 1
+                                if extra_taps > 0 and len(params.get("export_states") or []) > num_exports:
+                                    exported = params["export_states"][-1]
+                                    for _ in range(extra_taps):
+                                        params["export_states"].append(torch.empty_like(exported))
 
                                 max_transient[i] = max(max_transient.get(i, 0), transient)
                                 # Models with mixed layer type and dramatically different transient memory requirements
@@ -432,6 +465,10 @@ class Model_LSMixin(ABC):
                         # States the failed attempt exported belong to the module now retried elsewhere
                         if params.get("export_states"):
                             del params["export_states"][num_exports:]
+                        if prev_gr_export_next is None:
+                            params.pop("_gr_export_next", None)
+                        else:
+                            params["_gr_export_next"] = prev_gr_export_next
                         if "recurrent_states" in params:
                             for rs in params["recurrent_states"]:
                                 rs.reset()
@@ -467,6 +504,55 @@ class Model_LSMixin(ABC):
             yield
 
 
+<<<<<<< <repo>/exllamav3/model/model_ls.py
+=======
+    @property
+    def last_kv_end(self) -> int:
+        """End of the modules a prefill runs, in fwd_modules"""
+        for i, (_, instance, idx) in enumerate(self.fwd_modules):
+            if (idx, instance) == self.last_kv_module_idx_instance:
+                return i + 1
+        return len(self.fwd_modules)
+
+
+    def run_section(self, x: torch.Tensor, params: dict, a: int, b: int, prefill: bool) -> torch.Tensor:
+        """Run fwd_modules[a:b] of a prefill, or of a forward"""
+        from ..modules.transformer import TransformerBlock
+        mods = self.fwd_modules
+        if prefill:
+            for i in range(a, b):
+                module, instance, idx = mods[i]
+                params["layer_instance"] = instance
+                params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
+                x = module.prepare_for_device(x, params)
+                # Fold this block's MLP residual add into the next block's input norm (same section & device)
+                nxt = mods[i + 1][0] if i + 1 < b else None
+                params["resid_defer"] = (
+                    type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+                )
+                x = module.forward(x, params)
+            params.pop("resid_defer", None)
+            pending = params.pop("resid_pending", None)
+            if pending is not None:
+                x += pending
+            return x
+
+        for i in range(a, b):
+            module, instance, idx = mods[i]
+            params["layer_instance"] = instance
+            if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
+                x = x[..., -num:, :].contiguous()
+            x = module.prepare_for_device(x, params)
+            # A block may leave its final residual add to the next block's input norm (same device)
+            nxt = mods[i + 1][0] if i + 1 < b else None
+            params["resid_defer"] = (
+                type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
+            )
+            x = module.forward(x, params)
+        return x
+
+
+>>>>>>> /tmp/up172/exllamav3/model/model_ls.py
     def prefill_ls(
         self,
         x: torch.Tensor,
@@ -474,6 +560,7 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
+<<<<<<< <repo>/exllamav3/model/model_ls.py
         for module, instance, idx in self.fwd_modules:
             params["layer_instance"] = instance
             pf = (idx, instance) == self.last_kv_module_idx_instance
@@ -482,6 +569,11 @@ class Model_LSMixin(ABC):
             x = module.forward(x, params)
             if pf:
                 break
+=======
+        self.run_section(x, params, 0, self.last_kv_end, True)
+        hc_flush(params)
+        params.pop("_gr_export_next", None)
+>>>>>>> /tmp/up172/exllamav3/model/model_ls.py
         del params["prefill"]
         return None
 
@@ -493,6 +585,7 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
+<<<<<<< <repo>/exllamav3/model/model_ls.py
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
         for i, (module, instance, idx) in enumerate(mods):
@@ -506,6 +599,11 @@ class Model_LSMixin(ABC):
                 type(module) is TransformerBlock and type(nxt) is TransformerBlock and nxt.device == module.device
             )
             x = module.forward(x, params)
+=======
+        x = self.run_section(x, params, 0, len(self.fwd_modules), False)
+        hc_flush(params)
+        params.pop("_gr_export_next", None)
+>>>>>>> /tmp/up172/exllamav3/model/model_ls.py
         params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)
         if pending is not None:

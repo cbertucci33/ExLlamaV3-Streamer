@@ -107,8 +107,9 @@ struct BC_GatedDeltaNet
 // shape gets its own lazily-configured Slot with exact-size scratch statics
 struct BC_GatedDeltaNetSplit
 {
-    static constexpr int MAX_BSZ = 8;
+    static constexpr int MAX_BSZ = 32;
     static constexpr int MAX_QLEN = 16;
+    static constexpr int MAX_R = 128;   // rows of a slot: bsz * seqlen
 
     std::shared_ptr<BC_LinearEXL3> qkv_proj;
     std::shared_ptr<BC_LinearEXL3> z_proj;
@@ -134,7 +135,7 @@ struct BC_GatedDeltaNetSplit
     float qkvz_K = 0;
     bool qkvz_mcg = false;
     bool qkvz_mul1 = false;
-    at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_carrier;
+    at::Tensor qkvz_size_n, qkvz_n_stride, qkvz_had_src, qkvz_conv_off, qkvz_carrier;
     void set_qkvz_bundle
     (
         at::Tensor ptrs_trellis,
@@ -188,6 +189,7 @@ struct BC_GatedDeltaNetSplit
         int graph_state_size = -1;
         int graph_hist_stride = -1;
         bool graph_state_half = false;
+        bool graph_conv_fused = false;
         // Speculative-pass slots: the conv_out/beta/g statics view one cache's staged scan-input
         // buffers (the rewind replays from them), so the slot is bound to that cache; a pass for
         // another cache reconfigures (and recaptures)
@@ -421,6 +423,7 @@ struct BC_Mamba2
         int graph_state_size = -1;
         int graph_hist_stride = -1;
         bool graph_state_half = false;
+        bool graph_conv_fused = false;
         // Speculative-pass slots: the conv_out/beta/g statics view one cache's staged scan-input
         // buffers (the rewind replays from them), so the slot is bound to that cache; a pass for
         // another cache reconfigures (and recaptures)

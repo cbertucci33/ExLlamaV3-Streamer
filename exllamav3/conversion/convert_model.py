@@ -27,7 +27,7 @@ from .moe_affinity import make_store as make_affinity_store, merge_stores as mer
     combine_down as combine_affinity_down, quantize_gate_up as quantize_affinity_gate_up
 from .allocation import create_q_strategy, create_q_strategy_from_recipe, print_strategy, HALF_RATES
 from ..loader.safetensors_alt import save_file, safe_open
-import os, shutil
+import contextlib, os, shutil, signal
 import json
 import threading
 from pathlib import Path
@@ -180,6 +180,19 @@ def load_preserves(args, job_state, num_rows):
     return [{saved["idx"]: row} for row in saved["rows"]]
 
 
+def save_pending_captures(pending_H: dict, filename: str, args):
+    """Hessians of modules that are visited again before they quantize (see the conversion schedule in main)"""
+    if pending_H:
+        torch.save(pending_H, os.path.join(args["work_dir"], filename))
+
+
+def load_pending_captures(args, job_state) -> dict:
+    path = os.path.join(args["work_dir"], "ckpt/pending_h.pt")
+    if not job_state.get("next_module_idx") or not os.path.exists(path):
+        return {}
+    return torch.load(path, weights_only = False)
+
+
 def load_tensor(filename, args):
     path = os.path.join(args["work_dir"], filename)
     with safe_open(path, framework = "pt", device = "cpu") as f:
@@ -206,8 +219,31 @@ def save_tensor(tensor, filename: str, args):
         }, path)
     else:
         save_file({
-            f"tensor": tensor
+            "tensor": tensor
         }, path)
+
+
+def recover_checkpoint(work_dir):
+    """
+    Checkpoint saving swaps ckpt_new/ in with two renames (ckpt/ to ckpt_old/, then ckpt_new/ to ckpt/). An interrupt
+    or crash between them leaves no ckpt/. The first rename only runs once ckpt_new/ is complete, so restore that,
+    else the previous checkpoint in ckpt_old/. Runs before prepare_env, which would recreate ckpt/ empty; an empty
+    ckpt/ left by an earlier failed resume is removed first
+    """
+    ckpt_dir = os.path.join(work_dir, "ckpt")
+    if os.path.exists(os.path.join(ckpt_dir, "job.json")):
+        return
+    if os.path.isdir(ckpt_dir):
+        try:
+            os.rmdir(ckpt_dir)
+        except OSError:
+            return  # not empty: leave it for the user to inspect
+    for name in ("ckpt_new", "ckpt_old"):
+        candidate = os.path.join(work_dir, name)
+        if os.path.exists(os.path.join(candidate, "job.json")):
+            print(f" -- Restoring checkpoint from {name}")
+            os.rename(candidate, ckpt_dir)
+            return
 
 
 def prepare_env(args):
@@ -303,7 +339,12 @@ def prepare(args) -> (dict, dict, bool, str):
             print(" !! Warning: with --recipe, --hq only applies to MTP layers")
 
     in_args = { "work_dir": args.work_dir }
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
     if args.resume and saved is None:
+=======
+    if args.resume:
+        recover_checkpoint(args.work_dir)
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
         in_args = load_dict("args.json", in_args)
         in_args["work_dir"] = args.work_dir
 
@@ -392,7 +433,7 @@ def prepare(args) -> (dict, dict, bool, str):
     if in_args["embed_bits"] != 16 and not 1 <= in_args["embed_bits"] <= 8:
         return None, None, False, f"--embed_bits must be an integer 1-8, or 16, got {in_args['embed_bits']}"
     if recipe_tensors is not None and not half_ok and any(v in HALF_RATES for v in recipe_tensors.values()):
-        return None, None, False, f"Recipe uses half-integer bitrates, which need the mul1 codebook"
+        return None, None, False, "Recipe uses half-integer bitrates, which need the mul1 codebook"
 
     # Recipe strategy travels with the job; a stored map from a resumed job wins over the file
     if recipe_tensors is not None and "recipe_strategy" not in in_args:
@@ -411,10 +452,15 @@ def prepare(args) -> (dict, dict, bool, str):
     in_args["max_module"] = args.max_module
 
     if args.resume:
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         job_state = saved["job"] if saved is not None else load_dict("ckpt/job.json", in_args)
         print(f" -- Resuming existing job")
+=======
+        job_state = load_dict("ckpt/job.json", in_args)
+        print(" -- Resuming existing job")
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
     else:
-        print(f" -- Creating new job")
+        print(" -- Creating new job")
         job_state = {
             "next_module_idx": 0,
             "q_strategy": None,
@@ -432,7 +478,7 @@ def prepare(args) -> (dict, dict, bool, str):
     print(f"    Target bitrate: {in_args['bits']} (decoder), {in_args['head_bits']} (head)")
     if in_args.get("recipe_strategy"):
         print(f"    Recipe: {in_args.get('recipe')} ({len(in_args['recipe_strategy'])} tensors)")
-    print(f"    Output scales: " + (
+    print("    Output scales: " + (
         "yaqa" if in_args["out_scales_hessian"] else
         {True: "always", False: "never", None: "auto"}[in_args["apply_out_scales"]]
     ))
@@ -459,22 +505,22 @@ def get_base_model(args):
     # Block-scaled fp4/fp8 checkpoint tensors stay packed in VRAM and dequantize per use (the capture and
     # advance forwards run one projection at a time anyway); lossless, see LinearFP16Packed
     config.infer_params.packed_fp16_source = True
-    print(f" -- Loaded model config")
+    print(" -- Loaded model config")
     print(f"    Architecture: {config.architecture}")
     model = Model.from_config(config)
     use_reference_state = not model.caps.get("uncalibrated_quantize", False)
     assert model.caps.get("can_quantize", True), "Cannot quantize this model type."
-    print(f" -- Created model instance:")
+    print(" -- Created model instance:")
     print(model.get_layout_tree(4))
     mtp_model = model.from_config(config, component = "mtp") if "mtp" in config.model_classes else None
     if mtp_model:
-        print(f" -- Created MTP model instance:")
+        print(" -- Created MTP model instance:")
         print(mtp_model.get_layout_tree(4))
     vision_bits = args.get("vision_bits", 0)
     assert vision_bits in (0, 16) or 1 <= vision_bits <= 8, \
-        f" ## --vision_bits must be 1-8, or 16 to store the vision model unquantized"
+        " ## --vision_bits must be 1-8, or 16 to store the vision model unquantized"
     if vision_bits not in (0, 16) and "vision" not in config.model_classes:
-        print(f" !! Warning, --vision_bits given but model has no vision component, ignoring")
+        print(" !! Warning, --vision_bits given but model has no vision component, ignoring")
         vision_bits = 16
     vision_model = model.from_config(config, component = "vision") \
         if vision_bits != 16 and "vision" in config.model_classes else None
@@ -491,7 +537,7 @@ def get_base_model(args):
         print(vision_model.get_layout_tree(4))
     if use_reference_state:
         tokenizer = Tokenizer.from_config(config)
-        print(f" -- Loaded tokenizer")
+        print(" -- Loaded tokenizer")
         print(f"    Vocab size: {tokenizer.actual_vocab_size}")
     else:
         tokenizer = None
@@ -499,14 +545,14 @@ def get_base_model(args):
         if config.rope_settings:
             config.rope_settings.print()
         else:
-            print(f" -- No RoPE settings")
+            print(" -- No RoPE settings")
     return config, model, mtp_model, vision_model, tokenizer, use_reference_state
 
 
 def prepare_state(args, job_state, config, model, tokenizer):
     idx = job_state["next_module_idx"]
     if idx == 0:
-        print(f" -- Preparing input state")
+        print(" -- Preparing input state")
         if args.get("cal_data"):
             print(f"    Calibration data: {args['cal_data']}")
             state = get_file_calibration(args, tokenizer)
@@ -514,18 +560,34 @@ def prepare_state(args, job_state, config, model, tokenizer):
             state = get_default_calibration(args, tokenizer)
         original_input_ids = None
     else:
-        if idx < len(model.modules):
-            print(f" -- Resuming at: {model.modules[idx].key}")
+        schedule = model.conversion_schedule()
+        if idx < len(schedule):
+            print(f" -- Resuming at: {model.modules[schedule[idx][0]].key}" +
+                  (f" (pass {schedule[idx][1] + 1})" if schedule[idx][1] else ""))
         else:
-            print(f" -- Resuming after: {model.modules[idx - 1].key}")
+            print(f" -- Resuming after: {model.modules[schedule[idx - 1][0]].key}")
         state = load_tensor("ckpt/state.safetensors", args)
         original_input_ids = load_tensor("ckpt/original_input_ids.safetensors", args)
     return state, original_input_ids
 
 
+# Set from the model's caps in main(). calibration_state_dtype: storage dtype of the calibration states between
+# modules, for models whose state is a wide stack (several hidden states per position). calibration_state_slot:
+# the slot of such a stack that the per-module error is measured on (the others pass through a module unchanged
+# and would dilute it)
+state_dtype = None
+state_slot = None
+
+def store_state(rs: torch.Tensor) -> torch.Tensor:
+    rs = rs.cpu()
+    return rs.to(state_dtype) if state_dtype is not None and rs.is_floating_point() and rs.dim() == 4 else rs
+
+
 def get_state_error(x, ref):
-     x = x.view(-1, x.shape[-1]).float()
-     ref = ref.view(-1, ref.shape[-1]).float()
+     if state_slot is not None and x.dim() == 4:
+         x, ref = x[:, :, state_slot], ref[:, :, state_slot]
+     x = x.reshape(-1, x.shape[-1]).float()
+     ref = ref.reshape(-1, ref.shape[-1]).float()
      err = torch.linalg.norm(x - ref, 'fro') / torch.linalg.norm(ref, 'fro')
      sq = sqnr(x, ref)
      cos = cosine_error(x, ref)
@@ -602,7 +664,8 @@ def get_out_hessian_diags(args, linears):
     return diags
 
 
-def make_quant_args(args, idx, K, devices, device_ratios = None, out_sensitivity = None, out_hessian_diag = None):
+def make_quant_args(args, idx, K, devices, device_ratios = None, out_sensitivity = None, out_hessian_diag = None,
+                    key = None):
     quant_args = {
         "seed": idx,
         "K": K,
@@ -610,6 +673,7 @@ def make_quant_args(args, idx, K, devices, device_ratios = None, out_sensitivity
         "device_ratios": device_ratios,
         "apply_out_scales": args["apply_out_scales"],
         "debug_dir": os.path.join(args["work_dir"], "debug"),
+        "key": key,
     }
     if out_sensitivity is not None:
         quant_args["out_sensitivity"] = out_sensitivity
@@ -724,6 +788,7 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
     if isinstance(capture_H, Hessians): capture_H.plan(groups)
 
     for group in groups:
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         with group_lease(capture_H, group):
             try:
                 if len(group) > 1:
@@ -768,6 +833,52 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                         out_sensitivity = out_sens.get(linear.key),
                         out_hessian_diag = out_hess.get(linear.key)
                     )
+=======
+        if len(group) > 1:
+            quant_args_list = [
+                make_quant_args(
+                    args,
+                    idx,
+                    strategy[l.key],
+                    *_tile_split_devices(l.weights_numel(), devices, device_ratios),
+                    out_sensitivity = out_sens.get(l.key),
+                    out_hessian_diag = out_hess.get(l.key),
+                    key = l.key,
+                ) for l in group]
+            with Timer() as t:
+                proxy_errs = convert_exl3_group(
+                    group,
+                    [capture_H[l.qmap] for l in group],
+                    quant_args_list,
+                    progress_str = f" -- <step>: {group_label(group)}",
+                )
+                for linear in group:
+                    assert isinstance(linear.inner, LinearEXL3)
+                    if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
+            time_str = f"  [{t.interval / len(group):4.2f} s]"
+            for linear, quant_args, proxy_err in zip(group, quant_args_list, proxy_errs):
+                print_quantized_linear(config, linear, quant_args, proxy_err, time_str)
+            malloc_trim()
+            continue
+
+        linear = group[0]
+        if strategy[linear.key] == 16:
+            print(
+                f" -- Unquantized: {linear.key:{config.stc.max_key_len() + 6}}"
+                f"  bpw: {16:5.2f}",
+                flush = True
+            )
+        else:
+            quant_args = make_quant_args(
+                args,
+                idx,
+                strategy[linear.key],
+                *_tile_split_devices(linear.weights_numel(), devices, device_ratios),
+                out_sensitivity = out_sens.get(linear.key),
+                out_hessian_diag = out_hess.get(linear.key),
+                key = linear.key,
+            )
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
                     with Timer() as t:
                         sr = os.path.join(args["work_dir"], f"images/{linear.key}.reg.jpg") \
@@ -786,6 +897,19 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                     malloc_trim()
             finally:
                 H_data_ = quant_args = quant_args_local = quant_args_list = None
+
+
+def abort_workers():
+    """
+    Ctrl-C while daemon worker threads may be inside long kernel launches: end the process without waiting for them.
+    A signal sent to one thread acts on the whole process (SIGTSTP suspends it). Dying by SIGINT, not exiting
+    normally, lets a calling shell loop stop too. A second Ctrl-C or a closed stdout cannot interrupt the exit.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    with contextlib.suppress(OSError):
+        print("Aborted.", flush = True)
+    os.kill(os.getpid(), signal.SIGINT)
+    os._exit(130)
 
 
 def quantize_linears_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state,
@@ -841,6 +965,7 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
             work_numel = sum(l.weights_numel() for g in dev_groups for l in g)
 
             for group in dev_groups:
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                 if worker_stop.is_set(): return
                 with group_lease(capture_H, group):
                     try:
@@ -880,15 +1005,59 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                             save_reg = False,
                             override_swap_device = device_idx
                         )
+=======
+                if len(group) > 1:
+                    quant_args_list = [
+                        make_quant_args(
+                            args, idx, strategy[l.key], [device_idx],
+                            out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key), key = l.key)
+                        for l in group
+                    ]
+                    proxy_errs = convert_exl3_group(
+                        group,
+                        [capture_H[l.qmap] for l in group],
+                        quant_args_list,
+                    )
+                    for linear, quant_args_local, proxy_err in zip(group, quant_args_list, proxy_errs):
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
                         assert isinstance(linear.inner, LinearEXL3)
                         if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
 
                         print_quantized_linear(config, linear, quant_args_local, proxy_err)
                         with progress_lock:
                             curr_progress += 1
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                         malloc_trim()
                     finally:
                         H_data_ = quant_args = quant_args_local = quant_args_list = None
+=======
+                    # The originals the group consumed are freed, but the host heap only hands them back
+                    # from its top: return what can be returned now rather than at the end of the module
+                    malloc_trim()
+                    continue
+
+                linear = group[0]
+                quant_args_local = make_quant_args(
+                    args, idx, strategy[linear.key], [device_idx],
+                    out_sensitivity = out_sens.get(linear.key), out_hessian_diag = out_hess.get(linear.key),
+                    key = linear.key)
+
+                H_data_, quant_args_local["H_out"] = get_H_data(args, linear, capture_H, state)
+                proxy_err = linear.convert_exl3(
+                    H_data_,
+                    quant_args = quant_args_local,
+                    verbose = args["verbose"],
+                    save_reg = False,
+                    override_swap_device = device_idx
+                )
+                assert isinstance(linear.inner, LinearEXL3)
+                if not exl3_quantize.NO_SWAP: linear.inner.swap_cpu()
+
+                print_quantized_linear(config, linear, quant_args_local, proxy_err)
+                with progress_lock:
+                    curr_progress += 1
+                malloc_trim()
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
             # The device is idle from here until the slowest thread finishes; its measured speed
             # steers the next module's split
@@ -902,24 +1071,28 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
             t = threading.Thread(target = work_thread, args = (device_idx, all_dev_groups[i]))
             t.daemon = True
             threads.append(t)
-    for t in threads:
-        t.start()
-
     try:
+        for t in threads:
+            t.start()
         with ProgressBar(" -- Quantizing (parallel)", max_progress, transient = True) as progress:
             while any(t.is_alive() for t in threads) and not errors:
                 progress.update(curr_progress)
                 time.sleep(0.1)
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
     except KeyboardInterrupt as e:
         worker_stop.set()
         for t in threads: t.join()
         raise
+=======
+    except KeyboardInterrupt:
+        abort_workers()
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
     for t in threads: t.join()
     if errors:
         # Abort immediately (the other workers' remaining groups are wasted work); the traceback
         # of the failing worker is what the user needs to see
-        print(f" !! Quantization worker failed, aborting job")
+        print(" !! Quantization worker failed, aborting job")
         raise errors[0]
 
     for t in threads:
@@ -1019,18 +1192,22 @@ def run_row_workers(title, num_rows, workers, progress_count):
                 worker_stop.set()
         return inner
     threads = [threading.Thread(target = guard(w), daemon = True) for w in workers]
-    for t in threads:
-        t.start()
     try:
+        for t in threads:
+            t.start()
         with ProgressBar(title, num_rows) as progress:
             while any(t.is_alive() for t in threads):
                 progress.update(progress_count[0])
                 time.sleep(0.05)
             progress.update(progress_count[0])
     except KeyboardInterrupt:
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         worker_stop.set()
         for t in threads: t.join()
         raise
+=======
+        abort_workers()
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
     for t in threads:
         t.join()
     if errors:
@@ -1313,6 +1490,28 @@ def capture_module_parallel(
     return capture_H, capture_sens, ref_map
 
 
+def merge_capture(capture_H: dict, earlier: dict):
+    """Add the Hessians an earlier pass over the same module captured (a model that runs a range of layers more
+    than once, see Model.conversion_schedule) into this pass's capture dict; the proxy is a plain sum over
+    token batches, so passes merge exactly as device shards do"""
+    for qmap, hd in earlier.items():
+        m = capture_H.get(qmap)
+        if m is None:
+            capture_H[qmap] = hd
+            continue
+        m["H"] += hd["H"].to(m["H"].device)
+        if "H_aff" in hd:
+            if "H_aff" in m:
+                m["H_aff"] += hd["H_aff"].to(m["H_aff"].device)
+                m["aff_sum"] += hd["aff_sum"].to(m["aff_sum"].device)
+            else:
+                m["H_aff"], m["aff_sum"] = hd["H_aff"], hd["aff_sum"]
+        m["count"] += hd["count"]
+        m["num_total"] += hd["num_total"]
+        m["inf_nan"] += hd["inf_nan"].to(m["inf_nan"].device)
+    earlier.clear()
+
+
 def advance_state_parallel(
     model,
     modules,
@@ -1367,7 +1566,12 @@ def advance_state_parallel(
                         with lock:
                             bad_rows.add(i)
                         print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                     advance_output(state, i, rs, params, put_preserve)
+=======
+                    state[i] = store_state(rs)
+                    put_preserve(i, params)
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
                 ref = ref_states.get(i) if i < num_ref_states else None
                 if ref is not None and have_linears and not row_bad:
                     if isinstance(ref, disk_runtime.Reference): ref = ref.read()
@@ -1418,7 +1622,7 @@ def feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, m
     if state:
         print(
             f" -- Quantized: {module.key:{config.stc.max_key_len() + 8}}" +
-            (f"  bpw: {final_bpw:5.2f}" if final_bpw else f"  no_weights") +
+            (f"  bpw: {final_bpw:5.2f}" if final_bpw else "  no_weights") +
             (f"  rfn: {error:.6f}" if module.num_slices == 1 else "        rfn: N/A     ") +
             f"  cos: {cos_error:.6f}"
             f"  sqnr: {sqnr_:.6f}"
@@ -1429,7 +1633,7 @@ def feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, m
     else:
         print(
             f" -- Quantized: {module.key:{config.stc.max_key_len() + 8}}" +
-            (f"  bpw: {final_bpw:5.2f}" if final_bpw else f"  no_weights") +
+            (f"  bpw: {final_bpw:5.2f}" if final_bpw else "  no_weights") +
             f"  [{module_time:.2f} s]" +
             host_rss_str(),
             flush = True
@@ -1485,7 +1689,7 @@ def main(args, job_state):
         args['effective_no_swap'] = no_swap
     exl3_quantize.NO_SWAP = no_swap
     if no_swap:
-        print(f" -- Swapping to system memory disabled (" + ("--no_swap" if args.get("no_swap") else "integrated GPU") + ")")
+        print(" -- Swapping to system memory disabled (" + ("--no_swap" if args.get("no_swap") else "integrated GPU") + ")")
     if args.get("device_ratios"):
         device_ratios = [int(d) for d in args["device_ratios"].split(",")]
         assert len(devices) == len(device_ratios), "--devices and --device_ratios must be same length"
@@ -1633,18 +1837,32 @@ def main(args, job_state):
         state = None
         bad_rows = set()
 
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
     if disk and state is not None: state.configure(model.modules)
 
     # Every pass over a module starts from what the last pass over the previous module preserved
     def get_preserve(si, params_):
         if disk: return
         preserve = quant_preserves[si].get(idx - 1, {})
+=======
+    # Every pass over a module starts from what the last pass over the previous step's module preserved. A step
+    # is one entry of the conversion schedule below; the layer instance of the step rides along here, since
+    # every calibration forward fetches its preserve first
+    def get_preserve(si, params_):
+        preserve = quant_preserves[si].get(step - 1, {})
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
         params_.update(preserve)
         params_["quant_preserve"] = dict(preserve)
+        if instance:
+            params_["layer_instance"] = instance
 
     def put_preserve(si, params_):
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         if disk: return
         quant_preserves[si] = {idx - 1: quant_preserves[si].get(idx - 1, {}), idx: params_["quant_preserve"]}
+=======
+        quant_preserves[si] = {step - 1: quant_preserves[si].get(step - 1, {}), step: params_["quant_preserve"]}
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
 
     # With multiple devices, run the capture and state-advance forward passes with calibration rows split
     # across replicas of the current module, one per device. Calibration rows are independent and the H proxy
@@ -1663,8 +1881,23 @@ def main(args, job_state):
         print(f" -- Affinity-weighted expert Hessians: eps {moe_aff_eps}, "
               f"up to {args['moe_affinity_rows']:,} of {cal_tokens:,} calibration tokens sampled per layer")
 
+    # Conversion schedule: one (module index, layer instance, mode) per step, normally every module once in
+    # "full" mode (capture, quantize, advance on the quantized weights). A model that runs a range of layers
+    # several times (Model.conversion_schedule) visits those modules once per pass: the earlier visits are
+    # "capture" steps, which accumulate the Hessians and advance the state on the unquantized weights, and the
+    # last visit quantizes against the Hessians of all passes
+    global state_dtype, state_slot
+    state_dtype = model.caps.get("calibration_state_dtype")
+    state_slot = model.caps.get("calibration_state_slot")
+    schedule = model.conversion_schedule()
+    pending_H = load_pending_captures(args, job_state)
+    if any(mode == "capture" for _, _, mode in schedule):
+        assert moe_aff_eps is None, "--moe_affinity_eps is not implemented for models with repeated layers"
+
     # Iterate over modules
-    for idx, module in enumerate(model.modules):
+    for step, (idx, instance, mode) in enumerate(schedule):
+        module = model.modules[idx]
+        capture_step = mode == "capture"
 
         get_temp_buffers.cache_clear()
         free_mem()
@@ -1674,7 +1907,7 @@ def main(args, job_state):
             timed_blocks = 0
 
         # If resuming, skip along to checkpoint index
-        if idx < job_state["next_module_idx"]:
+        if step < job_state["next_module_idx"]:
             continue
 
         if args["max_module"] is not None and idx > args["max_module"]:
@@ -1693,7 +1926,8 @@ def main(args, job_state):
 
             # Load current module
             slice_str = f" (slice {current_slice + 1}/{module.num_slices})" if slicing else ""
-            print(f" -- Loading unquantized module: {module.key}" + slice_str)
+            pass_note = f" (pass {instance + 1})" if instance or capture_step else ""
+            print(f" -- Loading unquantized module: {module.key}" + slice_str + pass_note)
             # Deferred mode batches every tensor of the module into coalesced, multithreaded
             # engine reads; big sparse layers otherwise pay one synchronous round trip per
             # expert tensor, which is latency-bound on slow/network storage. can_defer_load()
@@ -1808,15 +2042,19 @@ def main(args, job_state):
                     if aff_stores:
                         aff_store = merge_affinity_stores(aff_stores)
                         aff_stores = None
-                    print(f" -- Captured: {module.key}" + slice_str, flush = True)
+                    if idx in pending_H:
+                        earlier_H, earlier_sens = pending_H.pop(idx)
+                        merge_capture(capture_H, earlier_H)
+                        merge_out_sensitivity(capture_sens, earlier_sens)
+                    print(f" -- Captured: {module.key}" + slice_str + pass_note, flush = True)
 
                     # More feedback
                     if len(capture_H):
                         hfb_keys = [re.sub(r'\d+', '*', k) for k in capture_H.keys()]
                         hfb_keys = sorted(list(set(hfb_keys)))
-                        print(f" -- Hessians: " + ", ".join(hfb_keys))
+                        print(" -- Hessians: " + ", ".join(hfb_keys))
                     else:
-                        print(f" !! Hessians: None")
+                        print(" !! Hessians: None")
 
                     # Check for infs or NaNs in H
                     for k, v in capture_H.items():
@@ -1824,6 +2062,16 @@ def main(args, job_state):
                         if infs or nans:
                             numel = v["num_total"]
                             print(f" !! Warning: {k} state has {infs:,} inf values and {nans:,} NaN values (out of {numel:,})")
+
+            if capture_step:
+                # Keep the Hessians for the pass that quantizes; the module stays loaded, unquantized, for
+                # the state advance below
+                assert state is not None and not slicing, "repeated layers need a calibrated, unsliced conversion"
+                pending_H[idx] = (capture_H, capture_sens)
+                capture_H = capture_sens = None
+                ref_states = {}
+                linears = []
+                continue
 
             # Get submodules to quantize
             linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
@@ -1879,6 +2127,7 @@ def main(args, job_state):
             capture_H = None
             config.stc.close()
 
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         # Save layer tensors to working directory
         clear_temp_files(args)
         if disk:
@@ -1887,29 +2136,43 @@ def main(args, job_state):
             os.replace(os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors.partial"),
                        os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors"))
         else:
+=======
+        if capture_step:
+            # Nothing quantized on this visit: the state advances through the loaded, unquantized module
+            final_bpw = None
+            free_mem()
+            advance_replicas, calib_devices = None, [module.device]
+            if parallel_calib and not module.caps.get("prefer_cpu"):
+                advance_replicas, calib_devices = load_parallel_calib_modules(
+                    replica_models, idx, devices, None, need_bytes = _weight_bytes(module))
+            config.stc.close()
+        else:
+            # Save layer tensors to working directory
+            clear_temp_files(args)
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
             save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
 
-        # Output final bpw for layer
-        num_bytes = dsize(q_tensors)
-        num_bits = num_bytes * 8
-        final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
+            # Output final bpw for layer
+            num_bytes = dsize(q_tensors)
+            num_bits = num_bytes * 8
+            final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
 
-        # Reload module from memory. The quantizer's per-device workspaces are done with: release them so the
-        # state-advance replicas find the room (they are rebuilt when the next module quantizes)
-        get_temp_buffers.cache_clear()
-        free_mem()
-        config.stc.set_new_tensors(q_tensors)
-        module.load(
-            torch.device("cpu") if module.caps.get("prefer_cpu") else device,
-            source = q_tensors,
-            keep_source_weights = True
-        )
-        advance_replicas, calib_devices = None, [module.device]
-        if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
-            advance_replicas, calib_devices = load_parallel_calib_modules(
-                replica_models, idx, devices, None, source = q_tensors, need_bytes = _weight_bytes(module, q_tensors))
-        config.stc.set_new_tensors(None)
-        del q_tensors
+            # Reload module from memory. The quantizer's per-device workspaces are done with: release them so the
+            # state-advance replicas find the room (they are rebuilt when the next module quantizes)
+            get_temp_buffers.cache_clear()
+            free_mem()
+            config.stc.set_new_tensors(q_tensors)
+            module.load(
+                torch.device("cpu") if module.caps.get("prefer_cpu") else device,
+                source = q_tensors,
+                keep_source_weights = True
+            )
+            advance_replicas, calib_devices = None, [module.device]
+            if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
+                advance_replicas, calib_devices = load_parallel_calib_modules(
+                    replica_models, idx, devices, None, source = q_tensors, need_bytes = _weight_bytes(module, q_tensors))
+            config.stc.set_new_tensors(None)
+            del q_tensors
 
         # Advance state
         error = 0
@@ -1930,7 +2193,7 @@ def main(args, job_state):
                     ref_states,
                     len(linears) > 0,
                     idx >= len(model.modules) - 1,
-                    f" -- Forward pass: {module.key}",
+                    f" -- Forward pass: {module.key}" + pass_note,
                     bad_rows,
                 )
                 for rep in advance_replicas:
@@ -1943,7 +2206,7 @@ def main(args, job_state):
                 check_bad_rows(bad_rows, len(state))
             else:
                 num_measured = 0
-                with ProgressBar(f" -- Forward pass: {module.key}", len(state)) as progress:
+                with ProgressBar(f" -- Forward pass: {module.key}" + pass_note, len(state)) as progress:
                     for i in range(len(state)):
                         progress.update(i)
                         if i in bad_rows:
@@ -1963,7 +2226,12 @@ def main(args, job_state):
                             if not torch.isfinite(rs).all().item():
                                 bad_rows.add(i)
                                 print(f" !! Non-finite hidden state in calibration row {i}, excluding row")
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
                             advance_output(state, i, rs, params, put_preserve)
+=======
+                            state[i] = store_state(rs)
+                            put_preserve(i, params)
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
                         ref = ref_states.get(i) if i < num_ref_states else None
                         if ref is not None and len(linears) and i not in bad_rows:
                             if isinstance(ref, disk_runtime.Reference): ref = ref.read()
@@ -1991,7 +2259,11 @@ def main(args, job_state):
         # retains, not what the allocator happens to be holding
         malloc_trim()
         module_time = time.time() - start_module_time
-        feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, module_time)
+        if capture_step:
+            print(f" -- Advanced:  {module.key:{config.stc.max_key_len() + 8}}{pass_note}, Hessians kept"
+                  f"  [{module_time:.2f} s]" + host_rss_str(), flush = True)
+        else:
+            feedback_module(state, module, config, final_bpw, error, cos_error, sqnr_, module_time)
         report_auto_split()
         feedback_eta(idx, model, module_time)
 
@@ -1999,6 +2271,7 @@ def main(args, job_state):
         if not module.caps.get("retain_during_quant"):
             module.unload()
 
+<<<<<<< <repo>/exllamav3/conversion/convert_model.py
         # Checkpoint
         job_state["next_module_idx"] = idx + 1
         if disk and can_resume_quant:
@@ -2007,18 +2280,27 @@ def main(args, job_state):
             inventory[module.key] = disk_runtime.file_identity(path)
             disk_runtime.checkpoint(disk_root, args, job_state, state, inventory, snapshot_schedule())
         if not disk and can_resume_quant and \
+=======
+        # Checkpoint (next_module_idx counts schedule steps)
+        job_state["next_module_idx"] = step + 1
+        if can_resume_quant and \
+>>>>>>> /tmp/up172/exllamav3/conversion/convert_model.py
             time.time() > last_checkpoint_time + args["checkpoint_interval"] and \
             (args.get("last_checkpoint_index", -1) < 0 or idx <= args["last_checkpoint_index"]):
-            print(f" -- Saving checkpoint")
+            print(" -- Saving checkpoint")
             ckpt_dir = os.path.join(args["work_dir"], "ckpt")
             ckpt_dir_old = os.path.join(args["work_dir"], "ckpt_old")
             ckpt_dir_new = os.path.join(args["work_dir"], "ckpt_new")
-            os.makedirs(ckpt_dir_new, exist_ok = True)
+            if os.path.exists(ckpt_dir_new):
+                shutil.rmtree(ckpt_dir_new)
+            os.makedirs(ckpt_dir_new)
             job_state["bad_rows"] = sorted(bad_rows)
-            save_dict("ckpt_new/job.json", job_state, args)
             save_tensor(state, "ckpt_new/state.safetensors", args)
             save_tensor(original_input_ids, "ckpt_new/original_input_ids.safetensors", args)
-            save_preserves(quant_preserves, idx, "ckpt_new/preserve.pt", args)
+            save_preserves(quant_preserves, step, "ckpt_new/preserve.pt", args)
+            save_pending_captures(pending_H, "ckpt_new/pending_h.pt", args)
+            # Written last so recover_checkpoint() can treat job.json as the completion marker
+            save_dict("ckpt_new/job.json", job_state, args)
             if os.path.exists(ckpt_dir_old):
                 shutil.rmtree(ckpt_dir_old)
             os.rename(ckpt_dir, ckpt_dir_old)

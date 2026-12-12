@@ -61,6 +61,8 @@ struct BC_BlockSparseMLP
     bool act_gelu;
     bool act_silu_oai;
     bool act_relu2;     // non-gated relu2 (NemotronH): no gate projections, act on up alone
+    bool act_softcap;   // Inkling2 softcapped swiglu: act_limit caps the gate factor, act_limit2 the up lane
+    float act_limit2;
     bool gated;         // derived: false when the gates vector is empty
     std::shared_ptr<BC_GatedMLP> shared_experts;
     std::shared_ptr<BC_LinearFP16> shared_gate;
@@ -97,11 +99,17 @@ struct BC_BlockSparseMLP
 
 #if defined(USE_ROCM)
     // RDNA fused decode (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_rocm_moe_decode): taken by run_bszN
-    // for gated SiLU experts without biases or expert-range masking; anything else keeps the kernels above
+    // across all activations, gated/non-gated experts, expert biases, and TP/EP expert-range masking
     bool rdna_moe = false;
-    at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate tables then up tables
-    int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0;
-    bool run_bszN_rdna(const at::Tensor& y, const at::Tensor& selected_experts, const at::Tensor& routing_weights);
+    at::Tensor rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh;     // (2E) gate+up tables if gated, else (E) up tables
+    int rdna_K_gu = 0, rdna_K_d = 0, rdna_cb = 0, rdna_act = 0;
+    bool run_bszN_rdna(
+        const at::Tensor& y,
+        const at::Tensor& selected_experts,
+        const at::Tensor& routing_weights,
+        const c10::optional<at::Tensor>& sh_o,
+        cudaEvent_t sh_ready_ev
+    );
 #endif
 
     int max_experts_per_token;
@@ -168,12 +176,67 @@ struct BC_BlockSparseMLP
         c10::optional<at::Tensor> _up_bias_ptrs,
         c10::optional<at::Tensor> _down_bias_ptrs,
         bool _act_relu2 = false,
-        bool _sh_coop = false
+        bool _sh_coop = false,
+        bool _act_softcap = false,
+        float _act_limit2 = 0.0f
+    );
+
+    cudaEvent_t launch_shared_expert
+    (
+        const at::Tensor& y,
+        int num_tokens,
+        c10::optional<at::Tensor>& sh_o,
+        bool allow_aux_stream
+    );
+
+    void run_bszN_impl
+    (
+        const at::Tensor& y,
+        at::Tensor& selected_experts,
+        at::Tensor& routing_weights,
+        const c10::optional<at::Tensor>& sh_o,
+        cudaEvent_t sh_ready_ev
     );
 
     void run_bszN
     (
         const at::Tensor& y,
+        at::Tensor& selected_experts,
+        at::Tensor& routing_weights,
+        bool allow_aux_stream = true
+    );
+
+    // Router of the fused decode path (set_router): with it, run_bszN_routed is the whole layer for a
+    // decode-sized step, the routing kernels (router_mode 0 = routing_ds3_nogroup, 1 = routing_std,
+    // into the caller's buffers) followed by the expert launches of run_bszN
+    bool has_router = false;
+    int router_mode = 0;    // 0: dots (routing_ds3_nogroup), 1: std / std_bias (routing_std)
+    at::Tensor router_gate;
+    c10::optional<at::Tensor> router_bias;
+    c10::optional<at::Tensor> router_per_expert_scale;
+    c10::optional<at::Tensor> router_gate_t;
+    c10::optional<at::Tensor> router_gate_i8;
+    c10::optional<at::Tensor> router_gate_sb;
+    float router_scale = 1.0f;
+    int router_act = 0;
+
+    void set_router
+    (
+        at::Tensor gate,
+        c10::optional<at::Tensor> bias,
+        float scaling_factor,
+        c10::optional<at::Tensor> gate_t,
+        int act_fn,
+        c10::optional<at::Tensor> gate_i8,
+        c10::optional<at::Tensor> gate_sb,
+        int mode = 0,
+        c10::optional<at::Tensor> per_expert_scale = c10::nullopt
+    );
+
+    void run_bszN_routed
+    (
+        const at::Tensor& y,
+        at::Tensor scores,
         at::Tensor& selected_experts,
         at::Tensor& routing_weights
     );

@@ -143,7 +143,24 @@ void cuda_causal_conv1d_update
     at::Tensor& out,
     bool activation,
     bool history,
-    bool incremental = false
+    bool incremental = false,
+    const c10::optional<at::Tensor>& dyn = c10::nullopt,   // (bsz, seqlen, groups, K) fp32 per-token tap offsets
+    bool token_major = false,                              // x is (bsz, seqlen, dim)
+    int state_offset = 0                                   // first channel of this convolution in conv_state
+);
+
+// Settled step of the fp16-state form (token-major, no history) with its result folded into a residual stack
+// in the same pass: stack[.., 0, :] += conv(x), or with push_slot >= 0 slot 0 moves to push_slot first and
+// starts over from conv(x). Any sequence length; x and stack must not overlap
+void causal_conv1d_into_stack
+(
+    const at::Tensor& x,                                   // (bsz, seqlen, dim) fp16 or fp32
+    at::Tensor& conv_state,                                // (num_slots, state_dim, state_size) fp16
+    const c10::optional<at::Tensor>& slots,                // (bsz) int or none (identity)
+    const at::Tensor& weight,                              // (dim, K) fp32
+    at::Tensor& stack,                                     // (bsz, seqlen, slots, dim) fp32
+    int push_slot,
+    int state_offset = 0
 );
 
 void cuda_causal_conv1d_update_gr
@@ -157,7 +174,10 @@ void cuda_causal_conv1d_update_gr
     bool activation,
     bool history,
     Graph* graph,
-    bool incremental = false
+    bool incremental = false,
+    const c10::optional<at::Tensor>& dyn = c10::nullopt,
+    bool token_major = false,
+    int state_offset = 0
 );
 
 // Split-projection (Qwen3.5) helper: cast/transpose qkv to bf16 mixed_qkv and compute beta/g from
@@ -191,6 +211,22 @@ void gdn_ba_gemv_gr
     const at::Tensor& w_t,          // [n, k] half
     const c10::optional<at::Tensor>& bias,  // [n] half
     at::Tensor& y,                  // [.., n] float
+    Graph* graph
+);
+
+// Fused fp16 b/a GEMV + gate op: computes beta = bf16(sigmoid(b) * beta_scale) and
+// g = -softplus(a + dt_bias) * exp(a_log) directly from x and the packed [2*H, k] ba weight,
+// eliminating the intermediate ba buffer and gated_delta_net_fused_op_3 launch.
+void gdn_ba_gate_gemv_gr
+(
+    const at::Tensor& x,                    // [.., k] half
+    const at::Tensor& w_t,                  // [2*H, k] half
+    const c10::optional<at::Tensor>& bias,  // [2*H] half
+    const at::Tensor& dt_bias,              // [H] bfloat16
+    const at::Tensor& a_log,                // [H] float or bfloat16
+    at::Tensor& beta,                       // out [.., H] bfloat16
+    at::Tensor& g,                          // out [.., H] float
+    const float beta_scale,
     Graph* graph
 );
 
@@ -263,6 +299,47 @@ struct ScanReplayJob
 };
 
 void batched_conv_rewind(std::vector<ConvRewindJob> const& jobs, int device_index);
+
+// Addresses and geometry of one layer's recurrent state and staged scan inputs (GDNLayerState), fixed
+// for the life of its buffers, from which rewind_recurrent_layers derives the jobs above
+struct RewindLayer
+{
+    int device_index;
+    uintptr_t conv;         // conv ring [slots, qkv_dim, conv_cols] bf16
+    int conv_cols;
+    int conv_k;
+    uintptr_t qkv;          // staged rows: [rows, qkv_dim] bf16
+    uintptr_t g;            // [rows, g_dim] fp32
+    uintptr_t beta;         // [rows, num_v_heads] bf16
+    int qkv_dim;
+    int g_dim;
+    uintptr_t state;        // pool [2 * slots, num_v_heads, k_head_dim, v_head_dim], fp32 or fp16
+    uintptr_t D;            // Mamba2 skip scales, else 0
+    int kind;
+    int num_k_heads;
+    int num_v_heads;
+    int k_head_dim;
+    int v_head_dim;
+    bool state_half;
+};
+
+// Rewind one sequence in every given layer after a speculative pass of last_history + 1 tokens, keeping
+// all but the last num_tokens: batched_conv_rewind per device, and unless the whole pass is kept,
+// batched_scan_replay from base_row into scratch_row per device and kernel geometry. (bsz, seqlen,
+// tstride) is the shape the staged rows were written in, spec_row the sequence's batch row in it
+void rewind_recurrent_layers
+(
+    std::vector<RewindLayer> const& layers,
+    int slot,
+    int last_history,
+    int num_tokens,
+    int spec_row,
+    int bsz,
+    int seqlen,
+    int tstride,
+    int base_row,
+    int scratch_row
+);
 
 // kind: 0 = gated delta rule, 1 = Mamba2, 2 = KDA (channelwise decay; requires 128x128 heads)
 void batched_scan_replay
