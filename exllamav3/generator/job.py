@@ -5,11 +5,7 @@ if TYPE_CHECKING:
     from .generator import Generator
 from ..constants import PAGE_SIZE
 import numpy as np
-<<<<<<< <repo>/exllamav3/generator/job.py
-from .pagetable import Sequence, tensor_hash_checksum, random_hash
-=======
 from .pagetable import Sequence, cache_salt_hash, tensor_hash_checksum, random_hash, is_content_hash, prev_ids
->>>>>>> /tmp/up172/exllamav3/generator/job.py
 from .filter import Filter
 import random
 import time
@@ -1637,16 +1633,6 @@ class Job:
                     "inv_freq": self.alt_rope_freqs,
                     "mm_span_prefix": mm_span_prefix,
                 }
-<<<<<<< <repo>/exllamav3/generator/job.py
-                if self.generator.draft_model:
-                    params.update(self.generator.draft_model.draft_verifier_params)
-                dm = self.generator.draft_model
-                if self.generator.mtp_draft and not (dm is not None and dm.caps.get("draft_uses_target_cache")):
-                    # MTP needs the target's post-final-norm state for every prompt token.
-                    # Normal prefill stops at the last cache-writing layer, before final norm.
-                    params["last_tokens_only"] = 1
-                    self.generator.model.forward(input_ids = prefill_ids, params = params)
-=======
                 gen = self.generator
                 if gen.prev_ids:
                     params["prev_ids"] = prev_ids([seq], [prefill_start], gen.prev_ids)
@@ -1667,7 +1653,6 @@ class Job:
                     then = partial(self.update_draft_from_prefill, seq, prefill_ids, prefill_start, prefill_end)
                 if gen.pipeline is not None and len(self.sequences) == 1:
                     gen.pipeline.prefill(prefill_ids, params, self, to_output, then)
->>>>>>> /tmp/up172/exllamav3/generator/job.py
                 else:
                     # (A drafter fed the last decoder layer's output takes the regular prefill, which runs
                     # through that layer)
@@ -1773,8 +1758,6 @@ class Job:
             results.append(r)
 
 
-<<<<<<< <repo>/exllamav3/generator/job.py
-=======
     def update_draft_from_prefill(
         self, seq, prefill_ids: torch.Tensor, prefill_start: int, prefill_end: int, params: dict
     ):
@@ -1827,7 +1810,6 @@ class Job:
             draft_state.rewind(draft_state.position - prefill_end)
 
 
->>>>>>> /tmp/up172/exllamav3/generator/job.py
     def allocate_pages(self):
         """
         Claim cache pages for this job after it leaves the pending queue.
@@ -1977,8 +1959,6 @@ class Job:
             self.last_recurrent_checkpoint_pos = seq.kv_position
 
 
-<<<<<<< <repo>/exllamav3/generator/job.py
-=======
     def rolls_checkpoint(self) -> bool:
         """
         Whether this job keeps a rolling checkpoint. The last page boundary of a job's output isn't known until
@@ -2068,7 +2048,6 @@ class Job:
                 cache.recycle(rolling)
 
 
->>>>>>> /tmp/up172/exllamav3/generator/job.py
     def find_recurrent_stash(self, target_pos: int):
         """
         Return the most recent page-aligned recurrent state stash at or before target_pos, refreshing its LRU

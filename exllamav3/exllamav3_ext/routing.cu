@@ -967,8 +967,6 @@ void routing_gemv_f32_kernel
 }
 
 
-<<<<<<< <repo>/exllamav3/exllamav3_ext/routing.cu
-=======
 // Multi-row fp32 router projection: scores (R, E) = x (R, k) @ gate_t (E, k)^T. Every (row, expert)
 // sum accumulates in the order of routing_gemv_f32_kernel (per-lane strided FMA chain, then the
 // shuffle tree), so a row projects to the same bits whatever row count it arrives in, on every
@@ -1183,7 +1181,6 @@ static void routing_proj_f32
 }
 
 
->>>>>>> /tmp/up172/exllamav3/exllamav3_ext/routing.cu
 /*
 Group-limited DS3 routing (n_group > 1) on fp32 logits
 
@@ -1978,19 +1975,6 @@ void routing_std_logits
     if (use_topk)
     {
         size_t shmem = (num_experts + num_warps) * sizeof(float);
-<<<<<<< <repo>/exllamav3/exllamav3_ext/routing.cu
-        routing_std_topk_kernel<<<bsz, num_threads, shmem, stream>>>
-        (
-            (const half*) scores.data_ptr(),
-            (int64_t*) topk_indices.data_ptr(),
-            (half*) topk_weights.data_ptr(),
-            (const bfloat16*) OPTPTR(per_expert_scale),
-            nullptr,
-            num_experts,
-            K,
-            bsz
-        );
-=======
         if (f32)
         {
             routing_std_topk_kernel<float><<<bsz, num_threads, shmem, stream>>>
@@ -2019,7 +2003,6 @@ void routing_std_logits
                 bsz
             );
         }
->>>>>>> /tmp/up172/exllamav3/exllamav3_ext/routing.cu
     }
     else
     {

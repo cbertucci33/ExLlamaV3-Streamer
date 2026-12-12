@@ -175,39 +175,7 @@ std::string normalize_tier_str(const std::string& raw)
     return s;
 }
 
-<<<<<<< <repo>/exllamav3/exllamav3_ext/cpu/moe_mul1.cpp
-    // seen: the dispatch word at spawn time, which belongs to a run that already completed
-    void worker_loop(int idx, uint64_t seen)
-    {
-        pin_self(idx);
-        int idle = 0;
-        while (true) {
-            const uint64_t g = dispatch.load(std::memory_order_acquire);
-            if (g == seen)
-            {
-                if (idx >= limit.load(std::memory_order_relaxed))
-                {
-                    live.fetch_sub(1, std::memory_order_release);
-                    return;
-                }
-                // Matches the outer job-ring poll's threshold (moe_handoff.cu)
-                if (++idle < 65536) { cpu_pause(); continue; }
-#ifdef __linux__
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-#else
-                // Never a timed nap here: Windows rounds short sleeps up to the timer quantum
-                // (default 15.6 ms), and the run() barrier turns one late waker into everyone
-                // oversleeping the next phase dispatc
-                uint64_t cmp = seen;
-                WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
-#endif
-                continue;
-            }
-            idle = 0;
-            seen = g;
-=======
 const CpuFeatures g_hw = detect_hw_features();
->>>>>>> /tmp/up172/exllamav3/exllamav3_ext/cpu/moe_mul1.cpp
 
 const Isa g_max_isa = []{
     if (const char* e = std::getenv("EXL3_MOE_CPU_MAX_ISA"))

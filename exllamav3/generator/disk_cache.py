@@ -867,8 +867,6 @@ class DiskPageCache:
         return self.pages[phash]["prev_hash"]
 
 
-<<<<<<< <repo>/exllamav3/generator/disk_cache.py
-=======
     def adopt(self, hashes: list) -> int:
         """
         Enter into the mirror the pages and checkpoints among `hashes` that another process using this
@@ -931,7 +929,6 @@ class DiskPageCache:
         return adopted
 
 
->>>>>>> /tmp/up172/exllamav3/generator/disk_cache.py
     def __len__(self):
         return len(self.pages)
 

@@ -441,9 +441,6 @@ void exl3_moe_cpu_worker_run
             if (load_acquire_u32(stage_tail) == shead)
             {
                 if (++s_idle < 65536) { cpu_pause_(); continue; }
-<<<<<<< <repo>/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-=======
                 {
                     // Nap length by time idle, so the wake penalty stays a small fraction of any gap: a decode step
                     // with a long GPU-only window keeps 100 us naps, 10 ms naps only after seconds between requests
@@ -454,7 +451,6 @@ void exl3_moe_cpu_worker_run
                     else moe_nap_us(10000);
                     s_idle = 65536 + 1;
                 }
->>>>>>> /tmp/up172/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
                 continue;
             }
             s_idle = 0;
@@ -507,14 +503,11 @@ void exl3_moe_cpu_worker_run
     uint32_t head = load_acquire_u32(jobs_head);
     uint32_t last_wake = 0;
     int idle = 0;
-<<<<<<< <repo>/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
-=======
     std::chrono::steady_clock::time_point idle_since{};
     // In-pass spin budget: covers the gap between decode steps (sampling, host bookkeeping) and runs of
     // layers that post no CPU job, so the first CPU layer of the next step finds the poller awake
     const auto poll_spin = moe_spin_budget("EXL3_MOE_POLL_SPIN_US", 4000);
     std::chrono::steady_clock::time_point spin_start{};
->>>>>>> /tmp/up172/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
     while (true)
     {
         if (load_acquire_u32(quit)) break;
@@ -530,11 +523,6 @@ void exl3_moe_cpu_worker_run
         if (load_acquire_u32(jobs_tail) == head)
         {
             // Spin hard in-pass (jobs arrive within microseconds of the GPU reaching the layer),
-<<<<<<< <repo>/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
-            // back off to naps when the queue has been dry for a while
-            if (++idle < 65536) { cpu_pause_(); continue; }
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
-=======
             // back off to two-tier naps (100us for first ~50ms, then 10ms between prompts)
             if (++idle < 65536)
             {
@@ -568,7 +556,6 @@ void exl3_moe_cpu_worker_run
                 else moe_nap_us(10000);
                 idle = 65536 + 1;
             }
->>>>>>> /tmp/up172/exllamav3/exllamav3_ext/cpu/moe_handoff.cu
             continue;
         }
         idle = 0;
