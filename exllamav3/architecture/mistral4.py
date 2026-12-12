@@ -8,7 +8,7 @@ from ..modules import RMSNorm, Embedding, TransformerBlock, MLAttention, GatedML
 from ..modules.attn import prepare_for_attn
 
 """
-Text stack of Mistral-Small-4 (conditional-generation wrapper with text_config.model_type
+Text stack of Mistral-Small-4 (Mistral3ForConditionalGeneration with text_config.model_type
 "mistral4"): DeepSeek-style MLA attention (q_lora 1024, kv_lora 256, nope 64 + rope 64,
 v_head 128) combined with the Ministral-3 Llama-4 position scale on the queries (applied to
 the full query by MLAttention, see mla_attn.py), and a 128-expert top-4 MoE with softmax

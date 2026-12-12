@@ -35,7 +35,7 @@ class Mistral3Config(Config):
         directory: str,
         **kwargs,
     ):
-        # Mistral-Small-4 shares the conditional-generation wrapper (same Pixtral
+        # Mistral-Small-4 shares the Mistral3ForConditionalGeneration wrapper (same Pixtral
         # tower and projector) around an MLA + MoE text stack; dispatch on the text model_type
         with open(os.path.join(directory, "config.json"), encoding = "utf8") as f:
             text_model_type = json.load(f).get("text_config", {}).get("model_type")
