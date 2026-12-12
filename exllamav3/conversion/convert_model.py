@@ -1819,6 +1819,9 @@ def main(args, job_state):
             finally:
                 if defer:
                     module.config.stc.end_deferred_load()
+            import os as _os2
+            if _os2.environ.get("EXL3_TRACE_MODULES"):
+                print(f"TRACE loaded {module.key} emb={getattr(module, 'embedding', 'n/a') is None}", flush = True)
             for m in module:
                 if m.used_alt_key and not slicing:
                     print(f"     - Cloned {m.key} from {m.alt_key}")
@@ -1996,6 +1999,8 @@ def main(args, job_state):
                     q_tensors.update(m.get_tensors())
 
             # Unload module
+            if _os2.environ.get("EXL3_TRACE_MODULES"):
+                print(f"TRACE pre-unload {module.key} emb={getattr(module, 'embedding', 'n/a') is None}", flush = True)
             if not module.caps.get("retain_during_quant"):
                 module.unload()
             capture_H = None
