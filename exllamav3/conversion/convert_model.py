@@ -2082,6 +2082,9 @@ def main(args, job_state):
                             row_input = state[i]
                         if i < num_ref_states or idx < len(model.modules) - 1:
                             if not isinstance(state, Rows): get_preserve(i, params)
+                            import os as _os
+                            if _os.environ.get("EXL3_TRACE_MODULES"):
+                                print(f"TRACE fwd {module.key} state={type(state).__name__} emb={getattr(module, 'embedding', 'n/a') is None}", flush = True)
                             rs = module.forward(row_input, params)
                             if not torch.isfinite(rs).all().item():
                                 bad_rows.add(i)
