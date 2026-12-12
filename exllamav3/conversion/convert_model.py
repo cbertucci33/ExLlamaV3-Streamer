@@ -2033,7 +2033,8 @@ def main(args, job_state):
             config.stc.set_new_tensors(None)
             del q_tensors
 
-        # Advance state
+        # Advance state (unquantized modules never load replicas: keep the names defined)
+        advance_replicas, calib_devices = None, [module.device]
         error = 0
         cos_error = 0
         sqnr_ = 0
