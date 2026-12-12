@@ -207,6 +207,39 @@ def routing_std_bias(bsz, cfg, y, params):
     return selected_experts, routing_weights
 
 
+def routing_softmax_bias(bsz, cfg, y, params):
+    """Nex-N3 router: softmax affinity over all experts, with the noaux_tc correction bias
+    applied to the top-k selection only. Weights are the *unbiased* softmax values of the
+    selected experts, renormalized over the top-k set and scaled by routed_scaling_factor.
+    Mirrors vLLM's topk_softmax with a correction bias (csrc/moe/topk_softmax_kernels.cu:
+    selection on softmax + bias, output weights from the unbiased scores). Composed in torch;
+    the MoE path below consumes the resulting indices/weights unchanged."""
+    E, K = cfg.num_experts, cfg.num_experts_per_tok
+    logits = torch.matmul(y.view(-1, y.shape[-1]).float(), cfg.gate_tensor.float())
+    scores = torch.softmax(logits, dim = -1)
+    bsz_eff = scores.shape[0]
+
+    if params.get("activate_all_experts"):
+        weights = scores
+        if cfg.routed_scaling_factor is not None:
+            weights = weights * cfg.routed_scaling_factor
+        selected = (
+            torch.arange(start = 0, end = E, dtype = torch.long, device = y.device)
+            .repeat((bsz_eff, 1))
+        )
+        return selected, weights.half()
+
+    scores_for_choice = scores
+    if cfg.e_score_correction_bias is not None:
+        scores_for_choice = scores + cfg.e_score_correction_bias.float().unsqueeze(0)
+    selected = torch.topk(scores_for_choice, K, dim = -1).indices
+    weights = scores.gather(-1, selected)
+    weights = weights / (weights.sum(dim = -1, keepdim = True) + 1e-20)
+    if cfg.routed_scaling_factor is not None:
+        weights = weights * cfg.routed_scaling_factor
+    return selected, weights.half()
+
+
 # TODO: Optimize top_k groups (for DS3)
 def routing_ds3(bsz, cfg, y, params):
     """Group-limited DS3 routing (n_group > 1): fp32 logits (the reference gate's precision;
