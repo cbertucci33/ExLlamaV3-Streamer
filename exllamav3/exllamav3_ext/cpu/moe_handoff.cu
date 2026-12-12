@@ -433,6 +433,7 @@ void exl3_moe_cpu_worker_run
         uint32_t shead = load_acquire_u32(stage_head);
         uint32_t s_last_wake = 0;
         int s_idle = 0;
+        std::chrono::steady_clock::time_point s_idle_since{};
         while (true)
         {
             if (load_acquire_u32(quit)) return;
