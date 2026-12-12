@@ -171,7 +171,8 @@ class BCAttn:
         self.num_kv_heads = module.num_kv_heads
         self.hidden_size = module.hidden_size
         self.sm_scale = module.sm_scale
-        self.window_size = module.sliding_window
+        wr = getattr(module, "window_right", 0)
+        self.window_size = (module.sliding_window, wr) if wr and module.sliding_window >= 0 else module.sliding_window
         self.softcap = module.logit_softcapping
 
         self.quant = k_bits > 0
@@ -673,7 +674,7 @@ class BCAttn:
             wts.fill_(1.0)
             cap = self.qsa_layer.pooled.shape[0] * self.qsa_layer.pooled.shape[1]
             s_max = -(-cap // 128) * 128
-            scores = sbuf("bca_qsa_scores", R, s_max)
+            scores = sbuf("bca_qsa_scores", R, s_max, dtype = idx.SCORE_DTYPE)
             # The scoring kernel writes only [0, T); the graphed warmup top-k scans the full
             # static width, so the tail must hold -inf from this one-time fill (the captured
             # graph patches the top-k scan width to T afterwards; eager calls narrow it to T)
