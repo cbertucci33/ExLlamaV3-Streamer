@@ -275,3 +275,30 @@ class GTensorCache:
         self.gen += 1
 
 g_tensor_cache = GTensorCache()
+
+
+_PINNED_FALLBACK_WARNED = [False]
+
+
+def pinned_host_copy(t: torch.Tensor) -> torch.Tensor:
+    """
+    Device -> host through a page-locked staging buffer, returning a pinned CPU tensor.
+
+    A plain .cpu() runs at the pageable copy rate, which on unified-memory parts (GB10/GB200)
+    measures ~60 MB/s against ~19 GB/s pinned. The calibration state advance moves one full
+    hidden state per row per module, so on a wide model the pageable path turns a minutes-long
+    conversion step into hours. Returning a pinned tensor also keeps the opposite direction
+    fast: Module.prepare_for_device uploads pinned sources without blocking the host.
+    """
+    if t.device.type == "cpu":
+        return t
+    try:
+        buf = torch.empty(t.shape, dtype = t.dtype, pin_memory = True)
+    except RuntimeError:
+        if not _PINNED_FALLBACK_WARNED[0]:
+            _PINNED_FALLBACK_WARNED[0] = True
+            print(" !! Warning: page-locked host memory unavailable, falling back to pageable copy")
+        return t.cpu()
+    buf.copy_(t, non_blocking = True)
+    torch.cuda.current_stream(t.device).synchronize()
+    return buf

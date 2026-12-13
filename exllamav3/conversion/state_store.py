@@ -28,7 +28,10 @@ class Pack:
     def put(self, tensor):
         import torch
         from ..loader.safetensors_alt import _tensor_bytes_view, _stream_write
-        t = tensor.detach().to('cpu').contiguous()
+        from ..util.tensor import pinned_host_copy
+        # Pinned staging rather than .to('cpu'): the pageable device->host rate on unified-memory
+        # parts is ~60 MB/s, three orders of magnitude below the pinned copy
+        t = pinned_host_copy(tensor.detach()).contiguous()
         size = t.numel() * t.element_size()
         if self.name is None or self.size + size > PACK_BYTES:
             self.name = uuid.uuid4().hex + '.pack'

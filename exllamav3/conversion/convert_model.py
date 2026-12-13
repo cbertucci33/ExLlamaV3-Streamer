@@ -26,8 +26,9 @@ from .ngram import quantize_embedding
 from .moe_affinity import make_store as make_affinity_store, merge_stores as merge_affinity_stores, \
     combine_down as combine_affinity_down, quantize_gate_up as quantize_affinity_gate_up
 from .allocation import create_q_strategy, create_q_strategy_from_recipe, print_strategy, HALF_RATES
+from ..util.tensor import pinned_host_copy
 from ..loader.safetensors_alt import save_file, safe_open
-import contextlib, os, shutil, signal
+import os, shutil
 import json
 import threading
 from pathlib import Path
@@ -158,7 +159,7 @@ def _preserve_to_cpu(o):
     return o
 
 
-def save_preserves(quant_preserves, idx, filename: str, args):
+def save_preserves(quant_preserves, idx, step, filename: str, args):
     """
     What the last completed module preserved for the modules after it (params["quant_preserve"]: shared
     K/V pools and index selections, carried mHC pre-weights, ...), per calibration row, so a resumed job can
@@ -166,7 +167,9 @@ def save_preserves(quant_preserves, idx, filename: str, args):
     """
     rows = [_preserve_to_cpu(qp.get(idx, {})) for qp in quant_preserves]
     if any(rows):
-        torch.save({"idx": idx, "rows": rows}, os.path.join(args["work_dir"], filename))
+        # "step" is the schedule position the checkpoint resumes from; "idx" is the module the rows
+        # are keyed on (they differ on models that visit a layer more than once)
+        torch.save({"idx": idx, "step": step, "rows": rows}, os.path.join(args["work_dir"], filename))
 
 
 def load_preserves(args, job_state, num_rows):
@@ -175,7 +178,7 @@ def load_preserves(args, job_state, num_rows):
     if not job_state.get("next_module_idx") or not os.path.exists(path):
         return [{} for _ in range(num_rows)]
     saved = torch.load(path, map_location = "cpu")
-    assert saved["idx"] == job_state["next_module_idx"] - 1 and len(saved["rows"]) == num_rows, \
+    assert saved["step"] == job_state["next_module_idx"] - 1 and len(saved["rows"]) == num_rows, \
         "ckpt/preserve.pt does not match the checkpoint"
     return [{saved["idx"]: row} for row in saved["rows"]]
 
@@ -353,8 +356,17 @@ def prepare(args) -> (dict, dict, bool, str):
         raise ValueError('Cannot switch calibration storage backend on resume')
     in_args['calibration_state_storage'] = backend
     in_args['disk_resume'] = saved is not None
-    if backend == 'disk' and not args.resume and os.path.exists(os.path.join(root, 'checkpoint.json')):
-        raise ValueError('Disk work directory already has a completed job; use --resume or a new directory')
+    # A disk job writes no args.json, so the backend flag alone cannot be trusted here: any
+    # checkpoint left in the work directory means this is not a new job. Without this check,
+    # relaunching a disk work directory without --calibration_state_storage disk silently starts
+    # a fresh memory-mode job in it (and overwrites its qtensors).
+    if not args.resume and (
+        os.path.exists(os.path.join(root, 'checkpoint.json')) or
+        os.path.exists(os.path.join(root, 'disk_state', 'checkpoint.json'))
+    ):
+        raise ValueError(
+            'Work directory already holds a completed job; use --resume or a new directory'
+        )
     if args.resume and backend == 'disk' and saved is None:
         raise RuntimeError('No completed disk checkpoint; start a new job rather than loading legacy state')
     prepare_env(in_args)
@@ -569,11 +581,6 @@ def prepare_state(args, job_state, config, model, tokenizer):
 # and would dilute it)
 state_dtype = None
 state_slot = None
-
-def store_state(rs: torch.Tensor) -> torch.Tensor:
-    rs = rs.cpu()
-    return rs.to(state_dtype) if state_dtype is not None and rs.is_floating_point() and rs.dim() == 4 else rs
-
 
 def get_state_error(x, ref):
      if state_slot is not None and x.dim() == 4:
@@ -790,7 +797,8 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                             strategy[l.key],
                             *_tile_split_devices(l.weights_numel(), devices, device_ratios),
                             out_sensitivity = out_sens.get(l.key),
-                            out_hessian_diag = out_hess.get(l.key)
+                            out_hessian_diag = out_hess.get(l.key),
+                            key = l.key
                         ) for l in group]
                     with Timer() as t:
                         proxy_errs = convert_exl3_group(
@@ -822,7 +830,8 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                         strategy[linear.key],
                         *_tile_split_devices(linear.weights_numel(), devices, device_ratios),
                         out_sensitivity = out_sens.get(linear.key),
-                        out_hessian_diag = out_hess.get(linear.key)
+                        out_hessian_diag = out_hess.get(linear.key),
+                        key = linear.key
                     )
 
                     with Timer() as t:
@@ -842,19 +851,6 @@ def quantize_linears_single(args, linears, config, strategy, idx, devices, devic
                     malloc_trim()
             finally:
                 H_data_ = quant_args = quant_args_local = quant_args_list = None
-
-
-def abort_workers():
-    """
-    Ctrl-C while daemon worker threads may be inside long kernel launches: end the process without waiting for them.
-    A signal sent to one thread acts on the whole process (SIGTSTP suspends it). Dying by SIGINT, not exiting
-    normally, lets a calling shell loop stop too. A second Ctrl-C or a closed stdout cannot interrupt the exit.
-    """
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    with contextlib.suppress(OSError):
-        print("Aborted.", flush = True)
-    os.kill(os.getpid(), signal.SIGINT)
-    os._exit(130)
 
 
 def quantize_linears_parallel(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state,
@@ -994,15 +990,19 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
         t.join()
 
 
-def check_bad_rows(bad_rows, num_rows, max_fraction = 0.10):
-    """Abort the job when too much of the calibration set has been excluded as non-finite: past
-    this point the remaining rows no longer represent the calibration distribution, and the
-    breakage itself indicates something structurally wrong worth investigating (see the Hessian
-    debug dumps in <work_dir>/debug/)."""
-    if len(bad_rows) > max_fraction * num_rows:
+def check_bad_rows(bad_rows, num_rows, max_fraction = 0.0):
+    """Abort the job the moment any calibration row goes non-finite.
+
+    Zero tolerance: rows are never silently excluded. Dropping a row hides a broken forward
+    pass and ships a model with pieces missing. The old 10% allowance let a job run for hours
+    before failing for exactly the same reason. Called after every module, so a broken first
+    layer stops the job in minutes instead of at module 39.
+    """
+    limit = max_fraction * num_rows if max_fraction > 0 else 0
+    if len(bad_rows) > limit:
         raise RuntimeError(
-            f"{len(bad_rows)} of {num_rows} calibration rows have produced non-finite states "
-            f"(> {max_fraction:.0%}), aborting job. Rows: {sorted(bad_rows)}"
+            f"{len(bad_rows)} of {num_rows} calibration rows produced non-finite states "
+            f"(allowed: {limit}), aborting job. Rows: {sorted(bad_rows)}"
         )
 
 
@@ -1185,7 +1185,9 @@ def advance_output(state, row, hidden, params, put_preserve):
     if isinstance(state, Rows):
         state.write(row, hidden, params)
     else:
-        state[row] = hidden.cpu()
+        # Pinned staging: the state row is carried to every remaining module, so it also needs
+        # to be pinned for the upload side (Module.prepare_for_device).
+        state[row] = pinned_host_copy(hidden)
         put_preserve(row, params)
 
 
@@ -1712,9 +1714,8 @@ def main(args, job_state):
                 [{} for _ in range(len(state))]
             )
         quant_preserves = load_preserves(args, job_state, len(state))
-        # Rows whose hidden state (or unquantized reference) has gone non-finite are excluded
-        # from all further capture, state advancement and error measurement. Persisted through
-        # checkpoints; the job aborts if more than 10% of all rows break
+        # Rows whose hidden state (or unquantized reference) has gone non-finite are persisted
+        # through checkpoints; check_bad_rows aborts the job on the first one (zero tolerance)
         bad_rows = set(job_state.get("bad_rows") or [])
         if bad_rows:
             print(f" -- Resuming with {len(bad_rows)} excluded calibration rows")
@@ -1939,13 +1940,14 @@ def main(args, job_state):
 
             if capture_step:
                 # Keep the Hessians for the pass that quantizes; the module stays loaded, unquantized, for
-                # the state advance below
+                # the state advance below. Break out of the slice loop (capture steps are never sliced)
+                # rather than continuing, so the step reaches the advance without the save/reload below
                 assert state is not None and not slicing, "repeated layers need a calibrated, unsliced conversion"
                 pending_H[idx] = (capture_H, capture_sens)
                 capture_H = capture_sens = None
                 ref_states = {}
                 linears = []
-                continue
+                break
 
             # Get submodules to quantize
             linears = [m for m in module if isinstance(m, Linear) and m.qmap and m.device is not None]
@@ -2001,38 +2003,44 @@ def main(args, job_state):
             capture_H = None
             config.stc.close()
 
-        # Save layer tensors to working directory
-        clear_temp_files(args)
-        if disk:
-            save_tensor(q_tensors, f"qtensors/{module.key}.safetensors.partial", args)
-            disk_runtime.sync_file(os.path.join(args["work_dir"], f"qtensors/{module.key}.safetensors.partial"))
-            os.replace(os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors.partial"),
-                       os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors"))
+        if capture_step:
+            # Nothing was quantized: no artifact, no bpw, no reload. The unquantized module stays
+            # loaded for the advance, exactly as upstream intends
+            final_bpw = None
+            advance_replicas, calib_devices = None, [module.device]
         else:
-            save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
+            # Save layer tensors to working directory
+            clear_temp_files(args)
+            if disk:
+                save_tensor(q_tensors, f"qtensors/{module.key}.safetensors.partial", args)
+                disk_runtime.sync_file(os.path.join(args["work_dir"], f"qtensors/{module.key}.safetensors.partial"))
+                os.replace(os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors.partial"),
+                           os.path.join(args['work_dir'], f"qtensors/{module.key}.safetensors"))
+            else:
+                save_tensor(q_tensors, f"qtensors/{module.key}.safetensors", args)
 
-        # Output final bpw for layer
-        num_bytes = dsize(q_tensors)
-        num_bits = num_bytes * 8
-        final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
+            # Output final bpw for layer
+            num_bytes = dsize(q_tensors)
+            num_bits = num_bytes * 8
+            final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
 
-        # Reload module from memory, in both storage modes: the state advance below runs the
-        # module, and the quantize pass unloaded it. The quantizer's per-device workspaces are
-        # done with: release them so the state-advance replicas find the room
-        get_temp_buffers.cache_clear()
-        free_mem()
-        config.stc.set_new_tensors(q_tensors)
-        module.load(
-            torch.device("cpu") if module.caps.get("prefer_cpu") else device,
-            source = q_tensors,
-            keep_source_weights = True
-        )
-        advance_replicas, calib_devices = None, [module.device]
-        if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
-            advance_replicas, calib_devices = load_parallel_calib_modules(
-                replica_models, idx, devices, None, source = q_tensors, need_bytes = _weight_bytes(module, q_tensors))
-        config.stc.set_new_tensors(None)
-        del q_tensors
+            # Reload module from memory, in both storage modes: the state advance below runs the
+            # module, and the quantize pass unloaded it. The quantizer's per-device workspaces are
+            # done with: release them so the state-advance replicas find the room
+            get_temp_buffers.cache_clear()
+            free_mem()
+            config.stc.set_new_tensors(q_tensors)
+            module.load(
+                torch.device("cpu") if module.caps.get("prefer_cpu") else device,
+                source = q_tensors,
+                keep_source_weights = True
+            )
+            advance_replicas, calib_devices = None, [module.device]
+            if state is not None and parallel_calib and not module.caps.get("prefer_cpu"):
+                advance_replicas, calib_devices = load_parallel_calib_modules(
+                    replica_models, idx, devices, None, source = q_tensors, need_bytes = _weight_bytes(module, q_tensors))
+            config.stc.set_new_tensors(None)
+            del q_tensors
 
         # Advance state (unquantized modules never load replicas: keep the names defined)
         error = 0
@@ -2127,7 +2135,7 @@ def main(args, job_state):
             module.unload()
 
         # Checkpoint
-        job_state["next_module_idx"] = idx + 1
+        job_state["next_module_idx"] = step + 1
         if disk and can_resume_quant:
             job_state['bad_rows'] = sorted(bad_rows)
             path = os.path.join(args['work_dir'], 'qtensors', module.key + '.safetensors')
@@ -2146,7 +2154,7 @@ def main(args, job_state):
             job_state["bad_rows"] = sorted(bad_rows)
             save_tensor(state, "ckpt_new/state.safetensors", args)
             save_tensor(original_input_ids, "ckpt_new/original_input_ids.safetensors", args)
-            save_preserves(quant_preserves, step, "ckpt_new/preserve.pt", args)
+            save_preserves(quant_preserves, idx, step, "ckpt_new/preserve.pt", args)
             save_pending_captures(pending_H, "ckpt_new/pending_h.pt", args)
             # Written last so recover_checkpoint() can treat job.json as the completion marker
             save_dict("ckpt_new/job.json", job_state, args)
