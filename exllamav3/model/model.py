@@ -8,6 +8,7 @@ from ..util import parse_int_list
 from ..util.memory import free_mem
 from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
+from .moe_cpu_affinity import sync_host_torch_threads
 from ..util.tensor import g_tensor_cache
 from ..cache.recurrent_util import advance_recurrent_states
 
@@ -46,6 +47,10 @@ class Model(Model_TPMixin, Model_LSMixin):
 
         # Modules dict
         self.modules_dict = None
+
+        # Default use_lora state for forward/prefill when caller does not specify params["use_lora"]
+        # (SoloSpec sets this to False on the target so non-drafting callers run pure base weights)
+        self.default_use_lora = True
 
         # Check compatibility
         self.check_compat()
@@ -158,6 +163,10 @@ class Model(Model_TPMixin, Model_LSMixin):
                 assert len(inner) == m.layer_idx, "Inner layers are not in order"
                 assert not epilog, "Inner layers are not consecutive"
                 inner.append(m)
+
+        bad = [idx for idx in layer_map if not 0 <= idx < len(inner)]
+        if bad:
+            raise ValueError(f"layer_map refers to layers {bad}, model has layers 0..{len(inner) - 1}")
 
         # Compile relayered list
         relayered = []
@@ -400,11 +409,14 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        sync_host_torch_threads()
+        if not self.default_use_lora and "use_lora" not in params:
+            params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
-            y = self.prefill_tp(x, params, self.last_kv_module_idx, self.modules)
+            y = self.prefill_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
             return y
         else:
@@ -446,7 +458,11 @@ class Model(Model_TPMixin, Model_LSMixin):
                 params["draft_embedding"] = emb
             return ids
         logits = lm.forward(lm.prepare_for_device(state, params), params)
-        logits = logits[..., :getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)]
+        vlim = params.get("vocab_limit") or getattr(self.config, "unpadded_vocab_size", self.config.vocab_size)
+        logits = logits[..., :vlim]
+        suppress = params.get("suppress_token_id")
+        if suppress is not None and suppress < logits.shape[-1]:
+            logits[..., suppress] = float("-inf")
         if flag == "probe":
             # Probe round: full head answers, the sparse pick is recorded alongside for the drift statistics
             full_ids = torch.argmax(logits, dim = -1)
@@ -471,11 +487,14 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        sync_host_torch_threads()
+        if not self.default_use_lora and "use_lora" not in params:
+            params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
-            y = self.forward_tp(x, params, self.last_kv_module_idx, self.modules)
+            y = self.forward_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
             return y
         else:
@@ -486,11 +505,25 @@ class Model(Model_TPMixin, Model_LSMixin):
             return y
 
 
+    def _shutdown_idle_moe_cpu_host(self):
+        hosts = getattr(self.config, "moe_cpu_hosts", None)
+        if not hosts:
+            return
+        comp = getattr(self, "component", "text")
+        host = hosts.get(comp)
+        if host is not None and host.live_layers == 0:
+            try:
+                host.shutdown()
+            finally:
+                hosts.pop(comp, None)
+
+
     def unload(self):
         if self.pipeline is not None:
             self.pipeline.flush()
         for module in self.modules:
             module.unload()
+        self._shutdown_idle_moe_cpu_host()
         # The loader's open slab blocks must not outlive the tensors sliced from them
         self.config.stc.release_arena()
         self.active_devices = []
@@ -658,20 +691,6 @@ class Model(Model_TPMixin, Model_LSMixin):
         if freeze:
             gc.freeze()
         try:
-            # Route CPU-offloaded MoE layers to this component's own worker and budget (an MTP head
-            # shares the config but loads after the main model's worker has already started)
-            self.config.infer_params.moe_cpu_component = getattr(self, "component", "text")
-
-            # CPU-offloaded experts: start the worker process now, so its own startup (the
-            # interpreter, torch, the checkpoint index) overlaps the first modules' loading
-            # instead of holding up the first offloaded layer. It idles if no layer ends up
-            # offloaded; unload shuts it down either way
-            from ..modules.block_sparse_mlp_cpu import cpu_budget
-            cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
-            if cpu_layers or cpu_split:
-                from .moe_cpu_host import MoeCpuHost
-                MoeCpuHost.for_config(self.config)._spawn()
-
             assert not (bool(reserve_per_device) and bool(use_per_device)), \
                 "Cannot specify both memory usage and memory reserve."
 
@@ -679,12 +698,35 @@ class Model(Model_TPMixin, Model_LSMixin):
             assert max_output_size >= 1, "max_output_size must be positive"
             assert max_output_factor >= 1, "max_output_factor must be positive"
 
-            # Load to single device
             if device is not None:
+                device = torch.device(device)
                 assert not bool(reserve_per_device) and not bool(use_per_device), \
                     "Cannot specify reserve_per_device or use_per_device when loading to single device."
                 assert not tensor_p, \
                     "Cannot use tensor_p when loading to single device."
+
+            # Route CPU-offloaded MoE layers to this component's own worker and budget (an MTP head
+            # shares the config but loads after the main model's worker has already started)
+            self.config.infer_params.moe_cpu_component = getattr(self, "component", "text")
+
+            # CPU-offloaded experts: start the worker process now, so its own startup (the
+            # interpreter, torch, the checkpoint index) overlaps the first modules' loading
+            # instead of holding up the first offloaded layer. Skip components and load modes
+            # that cannot offload any layer; if all MoE layers still prove ineligible or the
+            # load aborts before any layer registers, the finally block shuts it down
+            from ..modules.block_sparse_mlp_cpu import BlockSparseMLP_CPU, cpu_budget
+            cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
+            if (
+                (cpu_layers or cpu_split)
+                and not tensor_p
+                and (device is None or torch.device(device).type == "cuda")
+                and any(isinstance(m, BlockSparseMLP_CPU) for m in self)
+            ):
+                from .moe_cpu_host import MoeCpuHost
+                MoeCpuHost.for_config(self.config)._spawn()
+
+            # Load to single device
+            if device is not None:
                 self._load_single(progressbar, device, self.config, self.modules, verbose, attached)
                 self.output_device = self.modules[-1].device
 
@@ -756,8 +798,6 @@ class Model(Model_TPMixin, Model_LSMixin):
                 else:
                     if not self.caps.get("supports_tp"):
                         raise NotImplementedError(f"Tensor-parallel is not currently implemented for {self.config.architecture}")
-                    if self.layer_map():
-                        raise NotImplementedError(f"Tensor-parallel is not currently implemented for relayered models.")
                     # CPU expert offload hooks into a module's load onto a CUDA device. The TP loader
                     # stages modules on the CPU and the workers rebuild them from the export, so a
                     # requested offload would be dropped without notice and every expert would land
@@ -815,9 +855,15 @@ class Model(Model_TPMixin, Model_LSMixin):
             self._mark_caches_initialized()
             # A drafter loaded alongside: finished the way its own load would have
             if with_draft:
-                draft_model.output_device = draft_model.modules[-1].device
+                post_load = getattr(draft_model, "load_with_target", None)
+                if post_load is not None:
+                    post_load(self)
+                draft_model.output_device = (
+                    draft_model.modules[-1].device if draft_model.modules else self.output_device
+                )
                 draft_model._mark_caches_initialized()
         finally:
+            self._shutdown_idle_moe_cpu_host()
             if freeze:
                 gc.unfreeze()
 

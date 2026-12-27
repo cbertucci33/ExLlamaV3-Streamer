@@ -81,9 +81,13 @@ def model_identity(config) -> str:
 
 
 def _layer_key(key, layer) -> str | None:
-    """The module key of a cache layer: Cache.layers is keyed by placement tuples, the layer holds its module"""
+    """The module key of a cache layer: Cache.layers is keyed by (layer_idx, instance) tuples, the layer holds
+    its module; later instances of a relayered layer carry '#instance' (matching _side_keymap and mp_disk_layout)"""
     module = getattr(layer, "attention", None)
-    return getattr(module, "key", None) or getattr(key, "key", None)
+    base = getattr(module, "key", None) or getattr(key, "key", None)
+    if base is not None and isinstance(key, tuple) and len(key) >= 2 and key[1]:
+        return f"{base}#{key[1]}"
+    return base
 
 
 def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> tuple[str, dict]:
@@ -118,7 +122,7 @@ def cache_fingerprint(caches: list, canonical: list[dict], image_size: int) -> t
 
 def _raw(t: torch.Tensor) -> memoryview:
     """The bytes of a host tensor of any dtype (bf16 included) without a copy"""
-    return memoryview(t.contiguous().view(torch.uint8).numpy())
+    return memoryview(t.contiguous().reshape(-1).view(torch.uint8).numpy())
 
 
 def _itemsize(dtype_name: str) -> int:
@@ -188,9 +192,13 @@ def _set_writer_bg_priority():
 def _write_bg(f, file_offset: int, buf, pace: bool):
     """Write buf at file_offset; when pace=True on Linux, initiate chunked async writeback and drop
     cleaned pages from the OS page cache so write-behind does not burst the NVMe or evict hot read caches."""
-    mv = memoryview(buf).cast("B")
+    mv = memoryview(buf)
+    if mv.nbytes == 0:
+        return
+    if mv.ndim != 1 or mv.format != "B":
+        mv = mv.cast("B")
     n = len(mv)
-    if not pace or not sys.platform.startswith("linux") or n == 0:
+    if not pace or not sys.platform.startswith("linux"):
         f.seek(file_offset)
         f.write(mv)
         return
@@ -465,6 +473,9 @@ class DiskPageCache:
         self._ready_states = deque()
         self.min_state_distance = int(min_state_distance)
         self._deferred_release: dict[int, tuple] = {}     # id(stash) -> (stash, release fn)
+        # Releases the writer thread could not run itself (see _state_written): waiting to be run
+        # by the main thread, which is the only thread allowed on the tensor-parallel pipes
+        self._deferred_ready: deque = deque()
         self._promotions = 0                              # reads in flight
         self.max_promotions = max(2, cpu_tier.max_slots // 4)
 
@@ -1225,6 +1236,7 @@ class DiskPageCache:
         release_after_write. With force = True, the spacing test (min_state_distance) does not apply: the
         caller writes the last checkpoint of a chain (see Generator.flush_cache_to_disk).
         """
+        self.drain_deferred_releases()      # main thread, and the moment the freed buffers are reused
         if phash in self.states or phash in self.pending_states or not self._can_write():
             return False
         if not force and not self._spaced(phash, stashed.get("position", 0)):
@@ -2030,7 +2042,21 @@ class DiskPageCache:
             return
         deferred = self._deferred_release.pop(id(stashed), None)
         if deferred is not None:
-            deferred[1](deferred[0])
+            # Writer thread. The release is the recurrent cache's own, and it dispatches on the
+            # tensor-parallel command pipes to drop the ranks' copy of the stash; only the main
+            # thread may touch those pipes, so park it for the main thread instead of running it here
+            self._deferred_ready.append(deferred)
+
+
+    def drain_deferred_releases(self):
+        """Run the stash releases the writer thread parked (see _state_written). Call from the
+        main thread; every release that was deferred still runs, just not from the writer."""
+        while True:
+            with self._lock:
+                if not self._deferred_ready:
+                    return
+                stashed, release_fn = self._deferred_ready.popleft()
+            release_fn(stashed)
 
 
     # -- read path ---------------------------------------------------------------------------------------------
@@ -2093,6 +2119,7 @@ class DiskPageCache:
         sides into the ranks' recurrent caches under fresh handles (dispatched and waited for here, on the
         main thread). None if not on disk or unreadable.
         """
+        self.drain_deferred_releases()      # main thread; see _state_written
         if phash in self.pending_states:
             return self.pending_states[phash]
         if phash not in self.states:
@@ -2262,6 +2289,7 @@ class DiskPageCache:
         self._enqueue(("stop", ev))     # held behind any rank transfer still in flight
         ev.wait()
         self._writer.join()
+        self.drain_deferred_releases()
         for stashed, fn in list(self._deferred_release.values()):
             fn(stashed)
         self._deferred_release.clear()

@@ -17,6 +17,10 @@ def atomic_json(path, value):
     os.replace(temporary, path)
 
 
+def _is_runtime_lock(value):
+    return type(value).__name__ in ('lock', 'RLock', 'unlocked_lock')
+
+
 class Pack:
     """One writer lane. Reads have independent, immediately closed handles."""
     def __init__(self, directory):
@@ -108,7 +112,10 @@ class Pack:
             if torch.is_tensor(v):
                 return ['tensor', index, (reuse or {}).get(id(v)) or (tensor_pack or self).put(v)]
             if isinstance(v, dict):
-                return ['dict', index, [[visit(k), visit(x)] for k, x in v.items()]]
+                # Runtime-only sentinels (e.g. the per-Hessian finalize lock) are not calibration
+                # state: they are recreated on demand by their owner after a restore.
+                return ['dict', index, [[visit(k), visit(x)] for k, x in v.items()
+                                        if not _is_runtime_lock(x)]]
             if isinstance(v, (list, tuple)):
                 return [type(v).__name__, index, [visit(x) for x in v]]
             raise TypeError('Unsupported calibration value: ' + type(v).__name__)

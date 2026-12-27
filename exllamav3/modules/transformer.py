@@ -23,6 +23,10 @@ class TransformerBlock(Module):
         mlp_post_norm: RMSNorm | LayerNorm | None = None,
         attn_hc: HyperConnection | None = None,
         mlp_hc: HyperConnection | None = None,
+        alt_mlp_hc: Module | None = None,
+        alt_mlp_norm: RMSNorm | LayerNorm | None = None,
+        hc_enter: bool = False,
+        hc_leave: bool = False,
         key_layer_scalar: str | None = None,
         key_attn_resid_scalar: str | None = None,
         key_mlp_resid_scalar: str | None = None,
@@ -41,6 +45,10 @@ class TransformerBlock(Module):
         self.mlp_post_norm = mlp_post_norm
         self.attn_hc = attn_hc
         self.mlp_hc = mlp_hc
+        self.alt_mlp_hc = alt_mlp_hc
+        self.alt_mlp_norm = alt_mlp_norm
+        self.hc_enter = hc_enter
+        self.hc_leave = hc_leave
         self.qbits_key = qbits_key
         self.out_dtype = out_dtype
 
@@ -55,8 +63,8 @@ class TransformerBlock(Module):
         # Hyperconnection sites (mHC): the block's residual is (bsz, seq, hc_mult, hidden)
         # fp32 streams, mixed at each sublayer site instead of the plain residual add
         if attn_hc is not None or mlp_hc is not None:
-            assert attn_hc is not None and mlp_hc is not None, \
-                "hyperconnections require both attn_hc and mlp_hc"
+            assert (attn is None or attn_hc is not None) and (mlp is None or mlp_hc is not None), \
+                "hyperconnections require attn_hc for attn and mlp_hc for mlp"
             assert all(v is None for v in (
                 key_layer_scalar, key_attn_resid_scalar, key_mlp_resid_scalar,
             )), \
@@ -66,6 +74,8 @@ class TransformerBlock(Module):
         self.register_submodule(self.attn_norm)
         self.register_submodule(self.attn)
         self.register_submodule(self.attn_post_norm)
+        self.register_submodule(self.alt_mlp_hc)
+        self.register_submodule(self.alt_mlp_norm)
         self.register_submodule(self.mlp_hc)
         self.register_submodule(self.mlp_norm)
         self.register_submodule(self.mlp)
@@ -183,6 +193,10 @@ class TransformerBlock(Module):
         elif fuse_in and pending_ar is not None and not fuse_in_ar:
             backend.all_reduce(pending, pending_ar)
 
+        if self.hc_enter:
+            hc_mult = (self.attn_hc or self.mlp_hc).hc_mult
+            x = x.float().unsqueeze(2).expand(-1, -1, hc_mult, -1).contiguous()
+
         if self.attn:
             if self.attn_hc:
                 hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
@@ -235,6 +249,15 @@ class TransformerBlock(Module):
                 y = self.attn.forward(y, params)
             if params.get("prefill") and not export_state:
                 return x
+            # Alternate pre-attention MLP input (e.g. NemoChonk Shortcut MoE: routed experts read
+            # pre-attention state via params["residual"] while shared experts read post-attention x)
+            alt_resid = None
+            if self.alt_mlp_hc is not None or self.alt_mlp_norm is not None:
+                r = self.alt_mlp_hc.forward(x, params) if self.alt_mlp_hc is not None else x
+                alt_resid = (
+                    self.alt_mlp_norm.forward(r, params, out_dtype = torch.half)
+                    if self.alt_mlp_norm is not None else r.half()
+                )
             if y_resid_ar is None:
                 if self.attn_resid_scalar is not None:
                     y *= self.attn_resid_scalar
@@ -259,8 +282,10 @@ class TransformerBlock(Module):
                     y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
                 else:
                     y = y.half()
+                if self.attn is not None and alt_resid is not None:
+                    params["residual"] = alt_resid
             else:
-                params["residual"] = x
+                params["residual"] = alt_resid if (self.attn is not None and alt_resid is not None) else x
                 if y_resid_ar is not None:
                     y = backend.all_reduce_resid_rmsnorm(y_resid, x, self.mlp_norm, y_resid_ar, out_dtype = torch.half)
                 elif y_resid is not None:
@@ -275,7 +300,8 @@ class TransformerBlock(Module):
                 not self.mlp_hc and self.mlp_resid_scalar is None and self.mlp_post_norm is None and
                 getattr(self.mlp, "routed_post_norm", None) is None and
                 getattr(self.mlp, "shared_experts_post_norm", None) is None and
-                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                params.get("resid_defer") and "forward" not in self.__dict__ and
+                not export_state and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             )
             deferred_mlp = None
@@ -304,13 +330,18 @@ class TransformerBlock(Module):
             elif self.mlp_post_norm:
                 self.mlp_post_norm.forward(y, params, residual = x)
             elif (
-                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                params.get("resid_defer") and "forward" not in self.__dict__ and
+                not export_state and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             ):
                 params["resid_pending"] = y
                 return x
             else:
                 x += y
+
+        if self.hc_leave:
+            hc_flush(params)
+            x = x.mean(dim = 2)
 
         tail_hc = self.mlp_hc or self.attn_hc
         if (
@@ -333,7 +364,7 @@ class TransformerBlock(Module):
             # With hyperconnections the residual is a stream stack; export the stream mean as
             # the collapsed hidden state (streams start as broadcast copies of the embedding),
             # unless the connection names the state itself
-            if not self.attn_hc:
+            if not self.attn_hc or self.hc_leave:
                 x_ = x
             elif hasattr(self.attn_hc, "export_state"):
                 x_ = self.attn_hc.export_state(x)
@@ -349,6 +380,11 @@ class TransformerBlock(Module):
         if self.layer_scalar_f is not None:
             hc_flush(params)
             x *= self.layer_scalar_f
+
+        # A monkey-patched Module.forward (steering, activation capture) expects the returned
+        # tensor to carry this block's completed residual, not an unapplied params["hc_pending"]
+        if "forward" in self.__dict__ and "hc_pending" in params:
+            hc_flush(params)
 
         return to2(x, out_dtype, self.out_dtype)
 
@@ -373,6 +409,8 @@ class TransformerBlock(Module):
                 "key": self.key,
                 "layer_idx": self.layer_idx,
                 "out_dtype": self.out_dtype,
+                "hc_enter": self.hc_enter,
+                "hc_leave": self.hc_leave,
                 "key_layer_scalar": self.key_layer_scalar,
                 "key_attn_resid_scalar": self.key_attn_resid_scalar,
                 "key_mlp_resid_scalar": self.key_mlp_resid_scalar,
@@ -382,6 +420,8 @@ class TransformerBlock(Module):
                 "attn_norm",
                 "attn",
                 "attn_post_norm",
+                "alt_mlp_hc",
+                "alt_mlp_norm",
                 "mlp_hc",
                 "mlp_norm",
                 "mlp",
@@ -400,19 +440,25 @@ class TransformerBlock(Module):
         consumer = local_context["consumer"]
         device = local_context["device"]
 
-        def _import(name):
+        def _import(name, **kwargs):
             nonlocal exported, plan
-            return exported[name]["cls"].tp_import(local_context, exported[name], plan) \
+            return exported[name]["cls"].tp_import(local_context, exported[name], plan, **kwargs) \
                 if exported.get(name) else None
+
+        attn_hc = _import("attn_hc")
+        mlp_hc = _import("mlp_hc")
+        site_convs = [c for c in (getattr(attn_hc, "conv", None), getattr(mlp_hc, "conv", None)) if c is not None]
 
         module = TransformerBlock(
             config = None,
             **exported["kwargs"],
-            attn_hc = _import("attn_hc"),
+            attn_hc = attn_hc,
             attn_norm = _import("attn_norm"),
-            attn = _import("attn"),
+            attn = _import("attn", conv_tails = site_convs) if site_convs else _import("attn"),
             attn_post_norm = _import("attn_post_norm"),
-            mlp_hc = _import("mlp_hc"),
+            alt_mlp_hc = _import("alt_mlp_hc"),
+            alt_mlp_norm = _import("alt_mlp_norm"),
+            mlp_hc = mlp_hc,
             mlp_norm = _import("mlp_norm"),
             mlp = _import("mlp"),
             mlp_post_norm = _import("mlp_post_norm"),

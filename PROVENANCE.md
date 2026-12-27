@@ -1,10 +1,9 @@
 # Source provenance
 
 - Upstream: https://github.com/turboderp-org/exllamav3
-- Baseline: v1.7.2. The upstream tree is imported in this repository at commit
-  `be72e87` ("Publish upstream-based disk-backed calibration source"); that
-  upstream revision's own sha is not recorded in this checkout, so re-deriving the
-  merge base needs the v1.7.2 source archive.
+- Baseline: v1.7.6 (upstream commit `ae654789ee8e6d836c6f9ff9f9fec0200454c850`).
+  The tree was previously based on v1.7.2 and was rebased onto the v1.7.6 source
+  for release 1.1.
 - License: MIT; original copyright preserved in LICENSE.
 - Release strategy: clean source snapshot plus reviewed conversion changes.
 - Original upstream README: UPSTREAM_README.md.

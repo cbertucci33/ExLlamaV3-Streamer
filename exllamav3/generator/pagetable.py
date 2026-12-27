@@ -251,17 +251,30 @@ class Sequence:
         self.live = True
         self.prefill_complete = False
 
-        # Multimodal token spans
-        self.multimodal_mask = ids[0] >= FIRST_MM_EMBEDDING_INDEX
+        # Multimodal token spans: avoid allocating a prompt-length bool mask and running a second
+        # scan + nonzero() when the prompt contains no multimodal placeholder IDs (text-only jobs)
+        if ids.numel() and int(ids.max()) >= FIRST_MM_EMBEDDING_INDEX:
+            self.multimodal_mask = ids[0] >= FIRST_MM_EMBEDDING_INDEX
+        else:
+            self.multimodal_mask = None
         # First page whose chain holds a placeholder id (the hash chain of page i covers the first (i + 1) pages
         # of sequence_ids), None if the prompt has none. Placeholder ids are allocated per process, so pages
         # from here on, generated ones included, are not persistable across processes
-        mm = (seq_ids[0] >= FIRST_MM_EMBEDDING_INDEX).nonzero()
-        self.mm_first_page = int(mm[0]) // PAGE_SIZE if mm.numel() else None
+        if seq_ids is ids:
+            mm = self.multimodal_mask.nonzero() if self.multimodal_mask is not None else None
+        elif seq_ids.numel() and int(seq_ids.max()) >= FIRST_MM_EMBEDDING_INDEX:
+            mm = (seq_ids[0] >= FIRST_MM_EMBEDDING_INDEX).nonzero()
+        else:
+            mm = None
+        self.mm_first_page = int(mm[0]) // PAGE_SIZE if (mm is not None and mm.numel()) else None
 
         # MTP carry hidden — last hidden state of the previous prefill chunk, used to seed
         # the prev_hidden shift in update_kv_from_target. None until first prefill chunk runs.
         self.mtp_carry_hidden = None
+
+        # SoloSpec soft-embedding carry — (ids (L, K), weights (L, K)) from the previous verifier
+        # pass's unverified tail, fed into positions 1..L of the next draft block.
+        self.solospec_carry = None
 
 
     def prepare(self, has_prefix_token: bool, max_new_tokens: int):
@@ -1105,6 +1118,7 @@ class PageTable:
                     buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
                     all_rotations = get_all_rotations(cache.device)
                     ext.cache_rotate(cache, all_rotations, buffer)
+                c.pages_rewritten()
 
         # Write new page indices
         for page in self.all_pages:

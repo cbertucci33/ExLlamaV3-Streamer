@@ -46,13 +46,15 @@ def _routing_buffers(cfg, bsz, device):
     static cache is meant to hold only small buffers)."""
     E, K = cfg.num_experts, cfg.num_experts_per_tok
     if bsz <= ROUTING_CACHE_ROWS:
-        ws = lambda numel, dtype, tag: g_tensor_cache.get_bucketed(device, numel, dtype, tag)
-    else:
-        ws = lambda numel, dtype, tag: torch.empty((numel,), dtype = dtype, device = device)
+        return (
+            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, E), cfg.logits_dtype, "moe_route_logits")[:bsz],
+            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, K), torch.long, "moe_route_sel")[:bsz],
+            g_tensor_cache.get(device, (ROUTING_CACHE_ROWS, K), torch.half, "moe_route_w")[:bsz],
+        )
     return (
-        ws(bsz * E, cfg.logits_dtype, "moe_route_logits").view(bsz, E),
-        ws(bsz * K, torch.long, "moe_route_sel").view(bsz, K),
-        ws(bsz * K, torch.half, "moe_route_w").view(bsz, K),
+        torch.empty((bsz, E), dtype = cfg.logits_dtype, device = device),
+        torch.empty((bsz, K), dtype = torch.long, device = device),
+        torch.empty((bsz, K), dtype = torch.half, device = device),
     )
 
 # Score activations for the nogroup routing kernels (must match routing.cu)
@@ -94,6 +96,7 @@ class RoutingCFG:
     e_score_bias_f32: torch.Tensor | None = None      # grouped DS3 router: fp32 selection bias, lazy
     router_logits_f32_bsz1: torch.Tensor | None = None   # grouped DS3 router: single-row fp32 logits, lazy
     logits_dtype: torch.dtype = torch.half   # std routers: float = fp32 projection, top-k on unrounded logits
+    bias_on_logits: bool = False   # DS3 routing: selection bias on raw logits instead of sigmoid scores
 
 
 def _gate_t(cfg):
@@ -268,6 +271,7 @@ def routing_ds3(bsz, cfg, y, params):
     ext.routing_ds3_group(
         logits, cfg.e_score_bias_f32, selected_experts, routing_weights,
         cfg.routed_scaling_factor, ROUTING_ACT_SIGMOID, cfg.n_group, cfg.topk_group,
+        cfg.bias_on_logits,
     )
     return selected_experts, routing_weights
 
@@ -279,9 +283,14 @@ def _routing_ds3_torch(bsz, cfg, y, params):
     router_logits = torch.matmul(y.float(), cfg.gate_tensor.float())
 
     scores = router_logits.sigmoid()
-    scores_for_choice = scores.view(-1, cfg.num_experts)
-    if cfg.e_score_correction_bias is not None:
-        scores_for_choice = scores_for_choice + cfg.e_score_correction_bias.unsqueeze(0)
+    if cfg.bias_on_logits:
+        scores_for_choice = router_logits.view(-1, cfg.num_experts)
+        if cfg.e_score_correction_bias is not None:
+            scores_for_choice = scores_for_choice + cfg.e_score_correction_bias.unsqueeze(0)
+    else:
+        scores_for_choice = scores.view(-1, cfg.num_experts)
+        if cfg.e_score_correction_bias is not None:
+            scores_for_choice = scores_for_choice + cfg.e_score_correction_bias.unsqueeze(0)
 
     group_scores = (
         scores_for_choice.view(-1, cfg.n_group, cfg.num_experts // cfg.n_group)

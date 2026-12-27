@@ -14,6 +14,7 @@ stub jobs, so the test exercises only the scheduling/cleanup logic.
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -75,6 +76,9 @@ def make_generator(pending, active = (), max_batch_size = 16):
     # No disk tier: iterate() consults it after the job stages
     generator.disk_page_cache = None
     generator.disk_cache_write_interval = 0
+    generator.model = SimpleNamespace(config = SimpleNamespace())
+    generator.sparse_head = None
+    generator._decode_hot = False
     return generator
 
 
@@ -192,6 +196,9 @@ def test_async_deliver_error_as_raw_exception():
 
 def test_sync_generate_raises_on_error_result():
     generator = Generator.__new__(Generator)
+    generator.pipeline = None
+    generator.active_jobs = []
+    generator.pending_jobs = []
 
     def fake_enqueue(job):
         job.serial_number = 0

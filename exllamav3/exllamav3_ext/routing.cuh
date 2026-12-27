@@ -20,7 +20,8 @@ void routing_ds3_group
     const float scaling_factor,
     const int act_fn,
     const int n_group,
-    const int topk_group
+    const int topk_group,
+    const bool bias_on_logits = false
 );
 
 void routing_gemv_f32
@@ -61,7 +62,7 @@ void moe_split_map
 (
     at::Tensor sel,
     const at::Tensor& map,
-    at::Tensor hist,
+    const c10::optional<at::Tensor>& hist,
     at::Tensor sel_cpu,
     const int64_t first_cpu_slot
 );

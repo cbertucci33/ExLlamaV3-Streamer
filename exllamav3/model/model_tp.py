@@ -415,9 +415,10 @@ class Model_TPMixin:
         output GPU and every active device participates, state moves across ranks via GPU-side backend.broadcast
         without a synchronous D2H copy through SMProducer, and child None acks are deferred like forward_tp.
         """
+        head_key = self.modules[self.logit_layer_idx].key
         ad = {}
         for device in self.active_devices:
-            a, b, _ = self.plan[device]["lm_head"]
+            a, b, _ = self.plan[device][head_key]
             if b > a:
                 ad[device] = a
         vocab = getattr(self.config, "unpadded_vocab_size", None) or self.config.vocab_size
@@ -460,9 +461,10 @@ class Model_TPMixin:
                 child_dispatched.append(device)
             conn.send((mp_model_forward_lm_head_argmax, d_args))
 
-        out_pair, v_dtype = self.tp_worker_result(self.tp_output_device)
+        # Register the child acks first: if the output device raised, they are still drained at the next dispatch
         self.tp_pending_acks = child_dispatched
         self.tp_pending_refs = None if gpu_bcast else (child_in,)
+        out_pair, v_dtype = self.tp_worker_result(self.tp_output_device)
 
         pairs = out_pair.view(*out_pair.shape[:-1], -1, 2)
         vals = pairs[..., 0].view(torch.float32)
@@ -694,6 +696,13 @@ class Model_TPMixin:
             if last_module.caps.get("logits_output"):
                 self.tp_worker_dispatch_wait_multi(self.active_devices, mp_model_append_gather, ())
 
+            # Relayered models: ranks walk their loaded modules in mapped (module_idx, layer_instance) order
+            if self.layer_map():
+                fwd = [(idx, instance) for _, instance, idx in self.fwd_modules]
+                if last_module.caps.get("logits_output"):
+                    fwd.append((len(modules), 0))
+                self.tp_worker_dispatch_wait_multi(self.active_devices, mp_set_fwd_modules, (fwd,))
+
             # Final callback, 100% loaded
             if callback_sync: callback_sync(len(modules), len(modules))
             if generator: yield len(modules), len(modules)
@@ -772,7 +781,7 @@ class Model_TPMixin:
         self,
         x: torch.Tensor,
         params: dict,
-        last_kv_module_idx: int,
+        last_kv_module: tuple[int, int],
         modules: list,
     ):
         self.tp_worker_dispatch(-1, mp_cpu_reduce, ())
@@ -787,7 +796,7 @@ class Model_TPMixin:
         # before the other ranks had even received this forward command. Child ranks all receive the same
         # command, pickled once and sent as raw bytes (Connection.send is dumps + send_bytes, so this is
         # wire-identical) — per-rank pickling of the params dict was part of the dispatch stagger.
-        args = (x, params, last_kv_module_idx, True, None)
+        args = (x, params, last_kv_module, True, None)
         _check_command(mp_model_forward, args)
         msg = ForkingPickler.dumps((mp_model_forward, args))
         for device in self.active_devices:
@@ -797,12 +806,13 @@ class Model_TPMixin:
                 self.mp_parent_conn[device].send_bytes(msg)
         # Same deferred-ack scheme as forward_tp: only the inline pseudo-worker's result is
         # consumed here, child acks drain at the next dispatch
-        r = self.tp_worker_result(self.tp_output_device)
-        assert r is None, "TP logic error"
+        # Register the child acks first: if the output device raised, they are still drained at the next dispatch
         self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
         self.tp_pending_acks.append(-1)
         # See forward_tp: the exported recurrent-state handles must outlive the deferred acks
         self.tp_pending_refs = (args, params.get("recurrent_states"))
+        r = self.tp_worker_result(self.tp_output_device)
+        assert r is None, "TP logic error"
         params.pop("_tp_rewinds", None)
         self.restore_tp_params(params, reserve)
         return None
@@ -812,7 +822,7 @@ class Model_TPMixin:
         self,
         x: torch.Tensor,
         params: dict,
-        last_kv_module_idx: int,
+        last_kv_module: tuple[int, int],
         modules: list,
     ):
         # Warmup passes run without collectives (see Model.warmup), so the CPU reduce helper
@@ -831,7 +841,7 @@ class Model_TPMixin:
         # Keep the output-device pseudo-worker last for the same reason as prefill_tp(): its send() path executes
         # immediately in the main process and may block inside TP collectives until child workers arrive.
         # Shared pre-pickled command bytes for child ranks, as in prefill_tp
-        args = (x, params, last_kv_module_idx, False, None)
+        args = (x, params, last_kv_module, False, None)
         _check_command(mp_model_forward, args)
         msg = ForkingPickler.dumps((mp_model_forward, args))
         for device in self.active_devices:
@@ -843,14 +853,15 @@ class Model_TPMixin:
         # is already buffered. The child ranks' None acks (and the CPU helper's) are left in flight
         # and drained at the next dispatch, letting the caller queue sampling work on the output
         # device while the child processes finish their module walks
-        out = self.tp_worker_result(self.tp_output_device)
-        assert out is not None, "TP logic error"
+        # Register the child acks first: if the output device raised, they are still drained at the next dispatch
         self.tp_pending_acks = [d for d in self.active_devices if d != self.tp_output_device]
         if not warmup:
             self.tp_pending_acks.append(-1)
         # Pin the exported recurrent-state handles too: restore_tp_params swaps them out of the
         # params dict in place, so holding args alone would not keep their shared storages alive
         self.tp_pending_refs = (args, params.get("recurrent_states"))
+        out = self.tp_worker_result(self.tp_output_device)
+        assert out is not None, "TP logic error"
         # Warmup passes can trigger cold Triton JIT and GEMM autotuning independently on each rank
         # (TPBackendNull has no collectives), so drain synchronously with a generous timeout rather
         # than letting the next family's cache op hit the short steady-state timeout

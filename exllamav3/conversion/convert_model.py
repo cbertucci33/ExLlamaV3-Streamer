@@ -10,7 +10,7 @@ from .. import Config, Model, Tokenizer
 from ..modules import Linear, Embedding
 from ..modules.linear import convert_exl3_group
 from ..modules.mlp import merge_out_sensitivity, finalize_out_sensitivity
-from ..modules.quant.exl3_lib.quantize import auto_split, get_temp_buffers
+from ..modules.quant.exl3_lib.quantize import auto_split, clear_temp_buffers
 from ..modules.quant.exl3_lib import quantize as exl3_quantize
 from ..util.memory import is_integrated_device
 from ..modules.quant.exl3_lib.hessian_packed import packed_numel
@@ -540,9 +540,15 @@ def get_base_model(args):
         print(f" -- Created vision model instance (quantizing to {vision_bits} bpw):")
         print(vision_model.get_layout_tree(4))
     if use_reference_state:
-        tokenizer = Tokenizer.from_config(config)
-        print(" -- Loaded tokenizer")
-        print(f"    Vocab size: {tokenizer.actual_vocab_size}")
+        if not os.path.isfile(os.path.join(config.directory, "tokenizer.json")) and args.get("cal_data"):
+            class _PreTokenized:
+                actual_vocab_size = config.vocab_size
+            tokenizer = _PreTokenized()
+            print(" -- No tokenizer.json; using pre-tokenized calibration input")
+        else:
+            tokenizer = Tokenizer.from_config(config)
+            print(" -- Loaded tokenizer")
+            print(f"    Vocab size: {tokenizer.actual_vocab_size}")
     else:
         tokenizer = None
     if hasattr(config, "rope_settings"):
@@ -582,6 +588,16 @@ def prepare_state(args, job_state, config, model, tokenizer):
 state_dtype = None
 state_slot = None
 
+def store_state(rs: torch.Tensor, dst: torch.Tensor | None = None) -> torch.Tensor:
+    if state_dtype is not None and rs.is_floating_point() and rs.dim() == 4 and rs.dtype != state_dtype:
+        rs = rs.to(state_dtype)
+    if (
+        dst is not None and dst.device.type == "cpu" and
+        dst.shape == rs.shape and dst.dtype == rs.dtype and dst.is_contiguous()
+    ):
+        dst.copy_(rs)
+        return dst
+    return rs.cpu()
 def get_state_error(x, ref):
      if state_slot is not None and x.dim() == 4:
          x, ref = x[:, :, state_slot], ref[:, :, state_slot]
@@ -864,22 +880,11 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     groups = group_quant_linears(linears, strategy, capture_H if allow_grouping else None)
     if isinstance(capture_H, Hessians): capture_H.plan(groups)
 
-    # Split workload by group
-    all_dev_groups = [[] for _ in devices]
-
-    tot_numel = sum(linear.weights_numel() for linear in linears)
-    if device_ratios is None:
-        dev_numel = [tot_numel // len(devices) for _ in devices]
-    else:
-        tot_split = sum(device_ratios)
-        dev_numel = [tot_numel * r // tot_split for _, r in zip(devices, device_ratios)]
-
-    for group in groups:
-        g_numel = sum(linear.weights_numel() for linear in group)
-        fit = [d_numel - g_numel for d_numel in dev_numel]
-        bestfit = max(range(len(fit)), key = lambda x: fit[x])
-        dev_numel[bestfit] -= g_numel
-        all_dev_groups[bestfit].append(group)
+    # Dynamic work-stealing queue (largest groups first): avoids tail idle gaps when group counts
+    # don't divide evenly across GPUs or device speeds vary between gate/up and down groups
+    work_groups = sorted(groups, key = lambda g: -sum(l.weights_numel() for l in g))
+    work_idx = [0]
+    work_lock = threading.Lock()
 
     with progress_lock:
         curr_progress = 0
@@ -891,29 +896,38 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
     errors = []
     worker_stop.clear()
 
-    def work_thread(device_idx, dev_groups):
+    def work_thread(device_idx):
         try:
-            work_thread_(device_idx, dev_groups)
+            work_thread_(device_idx)
         except BaseException as e:
             errors.append(e)
             worker_stop.set()
 
-    def work_thread_(device_idx, dev_groups):
+    def work_thread_(device_idx):
         global curr_progress
 
         with torch.inference_mode():
             t0 = time.time()
-            work_numel = sum(l.weights_numel() for g in dev_groups for l in g)
+            work_numel = 0
 
-            for group in dev_groups:
-                if worker_stop.is_set(): return
+            while True:
+                if errors:
+                    return
+                with work_lock:
+                    gi = work_idx[0]
+                    if gi >= len(work_groups):
+                        break
+                    work_idx[0] = gi + 1
+                    group = work_groups[gi]
+
+                work_numel += sum(l.weights_numel() for l in group)
                 with group_lease(capture_H, group):
                     try:
                         if len(group) > 1:
                             quant_args_list = [
                                 make_quant_args(
                                     args, idx, strategy[l.key], [device_idx],
-                                    out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key))
+                                    out_sensitivity = out_sens.get(l.key), out_hessian_diag = out_hess.get(l.key), key = l.key)
                                 for l in group
                             ]
                             proxy_errs = convert_exl3_group(
@@ -927,15 +941,14 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                                 print_quantized_linear(config, linear, quant_args_local, proxy_err)
                                 with progress_lock:
                                     curr_progress += 1
-                            # The originals the group consumed are freed, but the host heap only hands them back
-                            # from its top: return what can be returned now rather than at the end of the module
                             malloc_trim()
                             continue
 
                         linear = group[0]
                         quant_args_local = make_quant_args(
                             args, idx, strategy[linear.key], [device_idx],
-                            out_sensitivity = out_sens.get(linear.key), out_hessian_diag = out_hess.get(linear.key))
+                            out_sensitivity = out_sens.get(linear.key), out_hessian_diag = out_hess.get(linear.key),
+                            key = linear.key)
 
                         H_data_, quant_args_local["H_out"] = get_H_data(args, linear, capture_H, state)
                         proxy_err = linear.convert_exl3(
@@ -955,18 +968,16 @@ def quantize_linears_parallel(args, linears, config, strategy, idx, devices, dev
                     finally:
                         H_data_ = quant_args = quant_args_local = quant_args_list = None
 
-            # The device is idle from here until the slowest thread finishes; its measured speed
-            # steers the next module's split
-            torch.cuda.synchronize(torch.device(device_idx))
-            auto_split.report("quant_thread", device_idx, work_numel, time.time() - t0)
+            if work_numel:
+                torch.cuda.synchronize(torch.device(device_idx))
+                auto_split.report("quant_thread", device_idx, work_numel, time.time() - t0)
 
-    # Launch
+    # Launch up to min(len(devices), len(work_groups)) workers
     threads = []
-    for i, device_idx in enumerate(devices):
-        if len(all_dev_groups[i]):
-            t = threading.Thread(target = work_thread, args = (device_idx, all_dev_groups[i]))
-            t.daemon = True
-            threads.append(t)
+    for device_idx in devices[:len(work_groups)]:
+        t = threading.Thread(target = work_thread, args = (device_idx,))
+        t.daemon = True
+        threads.append(t)
     try:
         for t in threads:
             t.start()
@@ -1425,7 +1436,10 @@ def advance_state_parallel(
     summed rfn/cos/sqnr over the reference rows and the number of rows measured. Rows in bad_rows are
     skipped; rows whose advanced state comes out non-finite are added to it.
     """
-    shards = calibration_row_shards(len(state), devices, device_ratios)
+    # Dynamic row work queue: advance_state_parallel is often PCIe-bound on wide multi-stream
+    # states, so pulling rows dynamically balances heterogeneous PCIe links without tail idle
+    next_row = [0]
+    num_rows = len(state)
     lock = threading.Lock()
     progress_count = [0]
     sums = [0.0, 0.0, 0.0, 0]
@@ -1433,10 +1447,12 @@ def advance_state_parallel(
     def make_worker(t_idx):
         def worker():
             module = modules[t_idx]
-            t0 = time.time()
-            done_rows = 0
-            for i in shards[t_idx]:
-                if worker_stop.is_set(): return
+            while True:
+                with lock:
+                    i = next_row[0]
+                    if i >= num_rows:
+                        break
+                    next_row[0] = i + 1
                 if i in bad_rows:
                     with lock:
                         progress_count[0] += 1
@@ -1474,11 +1490,9 @@ def advance_state_parallel(
                         sums[2] += sq
                         sums[3] += 1
                 row_input = rs = params = ref = None
-                done_rows += 1
                 with lock:
                     progress_count[0] += 1
             torch.cuda.synchronize(torch.device(devices[t_idx]))
-            auto_split.report("calib", devices[t_idx], done_rows, time.time() - t0)
         return worker
 
     run_row_workers(title, len(state), [make_worker(i) for i in range(len(modules))], progress_count)
@@ -1774,7 +1788,7 @@ def main(args, job_state):
         module = model.modules[idx]
         capture_step = mode == "capture"
 
-        get_temp_buffers.cache_clear()
+        clear_temp_buffers()
         free_mem()
 
         start_module_time = time.time()
@@ -2024,10 +2038,9 @@ def main(args, job_state):
             num_bits = num_bytes * 8
             final_bpw = num_bits / module.weights_numel() if module.weights_numel() else None
 
-            # Reload module from memory, in both storage modes: the state advance below runs the
-            # module, and the quantize pass unloaded it. The quantizer's per-device workspaces are
-            # done with: release them so the state-advance replicas find the room
-            get_temp_buffers.cache_clear()
+            # Reload module from memory. The quantizer's per-device workspaces are done with: release them so the
+            # state-advance replicas find the room (they are rebuilt when the next module quantizes)
+            clear_temp_buffers()
             free_mem()
             config.stc.set_new_tensors(q_tensors)
             module.load(
@@ -2170,7 +2183,7 @@ def main(args, job_state):
 
         for idx, module in enumerate(side_model.modules):
             assert module.num_slices <= 1
-            get_temp_buffers.cache_clear()   # see main loop
+            clear_temp_buffers()   # see main loop
             free_mem()
             start_module_time = time.time()
 

@@ -274,6 +274,7 @@ void hc_mix_finalize_kernel
     float* __restrict__ pre_out,         // (R, H) this site's own pre weights, written when non-null
     const int carry,                     // collapse with 0: own pre, 1: pre_in, 2: stream 0 (first carried site)
     const float post_eps,
+    const bool transpose_comb,           // true: comb stored as M (hc_apply applies M^T @ x); false: stored as M^T (applies M @ x)
     const HcNormArgs norm = {}
 )
 {
@@ -339,23 +340,41 @@ void hc_mix_finalize_kernel
             const unsigned mask = (H * H == 32) ? 0xffffffffu : ((1u << (H * H)) - 1u);
             float v = fmaf(mix_s[2 * H + threadIdx.x] * rmr, scale[2], base[2 * H + threadIdx.x]);
 
-            // softmax over rows
-            float m = hc_xor_max<1, H>(v, mask);
-            v = __expf(v - m);
-            float s = hc_xor_sum<1, H>(v, mask);
-            v = __fdividef(v, s) + hc_eps;
-
-            // column normalize, then (iters - 1) x (row, column)
-            float cs = hc_xor_sum<H, H * H>(v, mask);
-            v = __fdividef(v, cs + hc_eps);
-            for (int it = 0; it < sinkhorn_iters - 1; ++it)
+            if (hc_eps == 0.0f)
             {
-                float rs = hc_xor_sum<1, H>(v, mask);
-                v = __fdividef(v, rs + hc_eps);
-                cs = hc_xor_sum<H, H * H>(v, mask);
-                v = __fdividef(v, cs + hc_eps);
+                // Log-space Sinkhorn (exact match to SenseNova Loop MHCRouter, avoids underflow)
+                for (int it = 0; it < sinkhorn_iters; ++it)
+                {
+                    float mr = hc_xor_max<1, H>(v, mask);
+                    float sr = hc_xor_sum<1, H>(__expf(v - mr), mask);
+                    v -= mr + __logf(sr);
+                    float mc = hc_xor_max<H, H * H>(v, mask);
+                    float sc = hc_xor_sum<H, H * H>(__expf(v - mc), mask);
+                    v -= mc + __logf(sc);
+                }
+                v = __expf(v);
             }
-            comb[(size_t) r * H * H + threadIdx.x] = v;
+            else
+            {
+                // softmax over rows
+                float m = hc_xor_max<1, H>(v, mask);
+                v = __expf(v - m);
+                float s = hc_xor_sum<1, H>(v, mask);
+                v = __fdividef(v, s) + hc_eps;
+
+                // column normalize, then (iters - 1) x (row, column)
+                float cs = hc_xor_sum<H, H * H>(v, mask);
+                v = __fdividef(v, cs + hc_eps);
+                for (int it = 0; it < sinkhorn_iters - 1; ++it)
+                {
+                    float rs = hc_xor_sum<1, H>(v, mask);
+                    v = __fdividef(v, rs + hc_eps);
+                    cs = hc_xor_sum<H, H * H>(v, mask);
+                    v = __fdividef(v, cs + hc_eps);
+                }
+            }
+            const int out_idx = transpose_comb ? threadIdx.x : ((threadIdx.x % H) * H + (threadIdx.x / H));
+            comb[(size_t) r * H * H + out_idx] = v;
         }
         // the folded norm needs every thread of the block for its reductions
         if constexpr (!NORM)
@@ -1749,6 +1768,168 @@ void hc_apply_kernel
 
 // Shared launch logic. mode: fn rows M = 2H + H^2 (mix), 2H (mix without a comb matrix) or H (head)
 
+template <int H>
+static void hc_mix_launch_h
+(
+    const at::Tensor& streams,
+    const at::Tensor& fn,
+    const at::Tensor& base,
+    const at::Tensor& scale,
+    float rms_eps,
+    float hc_eps,
+    int sinkhorn_iters,
+    at::Tensor& partials,
+    at::Tensor* post,
+    at::Tensor* comb,
+    at::Tensor& collapsed,
+    cudaStream_t stream,
+    bool head,
+    bool nocomb,
+    bool fn_half,
+    bool half_out,
+    int R,
+    int D,
+    int row_len,
+    int n_chunks_a,
+    int chunk_cols,
+    int n_chunks_c,
+    int chunk_cols_c,
+    const HcPendingApply* pend,
+    const HcNormArgs* nrm,
+    const float* pre_in,
+    float* pre_out,
+    int carry,
+    float post_eps,
+    bool transpose_comb
+)
+{
+    constexpr int M_COMB = 2 * H + H * H;
+    constexpr int M_NOCOMB = 2 * H;
+    dim3 grid_a(n_chunks_a, R);
+    dim3 grid_c(n_chunks_c, R);
+    #define ARGS_A(FN_T) \
+        (const float*) streams.data_ptr(), (const FN_T*) fn.data_ptr(), \
+        (float*) partials.data_ptr(), row_len, chunk_cols
+    #define ARGS_C(POST, COMB) \
+        (const float*) streams.data_ptr(), (const float*) partials.data_ptr(), \
+        (const float*) base.data_ptr(), (const float*) scale.data_ptr(), \
+        POST, COMB, collapsed.data_ptr(), \
+        D, n_chunks_a, chunk_cols_c, rms_eps, hc_eps, sinkhorn_iters, pre_in, pre_out, carry, post_eps, transpose_comb
+    auto launch_partials = [&](auto m_tag)
+    {
+        constexpr int M_ = decltype(m_tag)::value;
+        if (R > 32)
+        {
+            dim3 grid_at(n_chunks_a, (R + HC_TILED_BM - 1) / HC_TILED_BM);
+            constexpr int nt = (M_ == 4) ? 128 : 256;
+            if (fn_half) hc_mix_partials_tiled_kernel<H, M_, half><<<grid_at, nt, 0, stream>>>(
+                (const float*) streams.data_ptr(), (const half*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
+            else         hc_mix_partials_tiled_kernel<H, M_, float><<<grid_at, nt, 0, stream>>>(
+                (const float*) streams.data_ptr(), (const float*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
+        }
+        else
+        {
+            if (fn_half) hc_mix_partials_kernel<H, M_, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
+            else         hc_mix_partials_kernel<H, M_, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
+        }
+    };
+    if (pend || nrm)
+    {
+        // The pending apply runs inside the partials kernel when each stream is a whole number of
+        // partials chunks (always at decode row counts); otherwise as its own launch first
+        const bool fusable = pend && (D % chunk_cols) == 0 && n_chunks_a % H == 0;
+        if (pend && !fusable)
+        {
+            int chunks_p = std::min(32, std::max(1, 256 / R));
+            int chunk_cols_p = ((D / chunks_p + 4 * NUM_THREADS - 1) / (4 * NUM_THREADS)) * (4 * NUM_THREADS);
+            dim3 grid_p((D + chunk_cols_p - 1) / chunk_cols_p, R);
+            #define ARGS_P(Y_T) \
+                (float*) streams.data_ptr(), (const Y_T*) pend->y, pend->post, pend->comb, nullptr, nullptr, D, chunk_cols_p
+            if (pend->y_half) hc_apply_kernel<H, half, true, false><<<grid_p, NUM_THREADS, 0, stream>>>(ARGS_P(half));
+            else              hc_apply_kernel<H, float, true, false><<<grid_p, NUM_THREADS, 0, stream>>>(ARGS_P(float));
+            #undef ARGS_P
+            cuda_check(cudaPeekAtLastError());
+        }
+        if (fusable)
+        {
+            dim3 grid_f(n_chunks_a / H, R);
+            #define ARGS_F(FN_T, Y_T) \
+                (float*) streams.data_ptr(), (const Y_T*) pend->y, pend->post, pend->comb, \
+                (const FN_T*) fn.data_ptr(), (float*) partials.data_ptr(), row_len, chunk_cols, n_chunks_a
+            #define LAUNCH_F(FN_T, Y_T) \
+                hc_apply_partials_kernel<H, M_COMB, FN_T, Y_T><<<grid_f, H * NUM_THREADS_A, 0, stream>>>(ARGS_F(FN_T, Y_T));
+            if (fn_half) { if (pend->y_half) { LAUNCH_F(half, half) } else { LAUNCH_F(half, float) } }
+            else         { if (pend->y_half) { LAUNCH_F(float, half) } else { LAUNCH_F(float, float) } }
+            #undef LAUNCH_F
+            #undef ARGS_F
+        }
+        else
+        {
+            launch_partials(std::integral_constant<int, M_COMB>{});
+        }
+        cuda_check(cudaPeekAtLastError());
+        float* post_p = (float*) post->data_ptr();
+        float* comb_p = (float*) comb->data_ptr();
+        if (nrm)
+        {
+            // One block per row covering all D columns
+            const int chunk_cols_c_n = ((D + 3) / 4) * 4;
+            hc_mix_finalize_kernel<H, M_COMB, false, true, true><<<dim3(1, R), NUM_THREADS, 0, stream>>>
+            (
+                (const float*) streams.data_ptr(), (const float*) partials.data_ptr(),
+                (const float*) base.data_ptr(), (const float*) scale.data_ptr(),
+                post_p, comb_p, collapsed.data_ptr(),
+                D, n_chunks_a, chunk_cols_c_n, rms_eps, hc_eps, sinkhorn_iters, pre_in, pre_out, carry, post_eps,
+                transpose_comb, *nrm
+            );
+        }
+        else
+            hc_mix_finalize_kernel<H, M_COMB, false, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, comb_p));
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
+    if (nocomb)
+    {
+        launch_partials(std::integral_constant<int, M_NOCOMB>{});
+        cuda_check(cudaPeekAtLastError());
+        float* post_p = (float*) post->data_ptr();
+        if (half_out)
+            hc_mix_finalize_kernel<H, M_NOCOMB, false, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, nullptr));
+        else
+            hc_mix_finalize_kernel<H, M_NOCOMB, false, false><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, nullptr));
+    }
+    else if (!head)
+    {
+        launch_partials(std::integral_constant<int, M_COMB>{});
+        cuda_check(cudaPeekAtLastError());
+        float* post_p = (float*) post->data_ptr();
+        float* comb_p = (float*) comb->data_ptr();
+        if (half_out)
+            hc_mix_finalize_kernel<H, M_COMB, false, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, comb_p));
+        else
+            hc_mix_finalize_kernel<H, M_COMB, false, false><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, comb_p));
+    }
+    else
+    {
+        if constexpr (H == 4)
+        {
+            launch_partials(std::integral_constant<int, 4>{});
+            cuda_check(cudaPeekAtLastError());
+            if (half_out)
+                hc_mix_finalize_kernel<4, 4, true, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(nullptr, nullptr));
+            else
+                hc_mix_finalize_kernel<4, 4, true, false><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(nullptr, nullptr));
+        }
+        else
+        {
+            TORCH_CHECK(false, "hc_head: H = 4 only");
+        }
+    }
+    #undef ARGS_A
+    #undef ARGS_C
+    cuda_check(cudaPeekAtLastError());
+}
+
 static void hc_mix_launch
 (
     const at::Tensor& streams,
@@ -1768,7 +1949,8 @@ static void hc_mix_launch
     const float* pre_in = nullptr,             // carried pre weights (see hc_mix_carry)
     float* pre_out = nullptr,
     int carry = 0,
-    float post_eps = 0.0f
+    float post_eps = 0.0f,
+    bool transpose_comb = true
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(streams.device());
@@ -1783,7 +1965,7 @@ static void hc_mix_launch
     int M = fn.size(0);
     bool head = M == H;
     bool nocomb = M == 2 * H;
-    TORCH_CHECK(H == 4, "hc_mix: H = 4 only");
+    TORCH_CHECK(H == 2 || H == 4, "hc_mix: H = 2 or 4 only");
     TORCH_CHECK(head || nocomb || M == 2 * H + H * H, "hc_mix: fn rows must be H, 2H or 2H + H^2");
     TORCH_CHECK(!nocomb || (!pend && !nrm && !carry), "hc_mix: no folds or carried weights without a comb matrix");
     TORCH_CHECK(fn.size(1) == row_len && D % 4 == 0, "hc_mix: dims");
@@ -1808,121 +1990,20 @@ static void hc_mix_launch
     int chunk_cols_c = ((D / chunks_c + 4 * NUM_THREADS - 1) / (4 * NUM_THREADS)) * (4 * NUM_THREADS);
     int n_chunks_c = (D + chunk_cols_c - 1) / chunk_cols_c;
 
-    dim3 grid_a(n_chunks_a, R);
-    dim3 grid_c(n_chunks_c, R);
-    #define ARGS_A(FN_T) \
-        (const float*) streams.data_ptr(), (const FN_T*) fn.data_ptr(), \
-        (float*) partials.data_ptr(), row_len, chunk_cols
-    #define ARGS_C(POST, COMB) \
-        (const float*) streams.data_ptr(), (const float*) partials.data_ptr(), \
-        (const float*) base.data_ptr(), (const float*) scale.data_ptr(), \
-        POST, COMB, collapsed.data_ptr(), \
-        D, n_chunks_a, chunk_cols_c, rms_eps, hc_eps, sinkhorn_iters, pre_in, pre_out, carry, post_eps
-    auto launch_partials = [&](auto m_tag)
+    if (H == 2)
     {
-        constexpr int M_ = decltype(m_tag)::value;
-        if (R > 32)
-        {
-            dim3 grid_at(n_chunks_a, (R + HC_TILED_BM - 1) / HC_TILED_BM);
-            constexpr int nt = (M_ == 4) ? 128 : 256;
-            if (fn_half) hc_mix_partials_tiled_kernel<4, M_, half><<<grid_at, nt, 0, stream>>>(
-                (const float*) streams.data_ptr(), (const half*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
-            else         hc_mix_partials_tiled_kernel<4, M_, float><<<grid_at, nt, 0, stream>>>(
-                (const float*) streams.data_ptr(), (const float*) fn.data_ptr(), (float*) partials.data_ptr(), R, row_len, chunk_cols);
-        }
-        else
-        {
-            if (fn_half) hc_mix_partials_kernel<4, M_, half><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(half));
-            else         hc_mix_partials_kernel<4, M_, float><<<grid_a, NUM_THREADS_A, 0, stream>>>(ARGS_A(float));
-        }
-    };
-    if (pend || nrm)
-    {
-        // The pending apply runs inside the partials kernel when each stream is a whole number of
-        // partials chunks (always at decode row counts); otherwise as its own launch first
-        const bool fusable = pend && (D % chunk_cols) == 0 && n_chunks_a % H == 0;
-        if (pend && !fusable)
-        {
-            int chunks_p = std::min(32, std::max(1, 256 / R));
-            int chunk_cols_p = ((D / chunks_p + 4 * NUM_THREADS - 1) / (4 * NUM_THREADS)) * (4 * NUM_THREADS);
-            dim3 grid_p((D + chunk_cols_p - 1) / chunk_cols_p, R);
-            #define ARGS_P(Y_T) \
-                (float*) streams.data_ptr(), (const Y_T*) pend->y, pend->post, pend->comb, nullptr, nullptr, D, chunk_cols_p
-            if (pend->y_half) hc_apply_kernel<4, half, true, false><<<grid_p, NUM_THREADS, 0, stream>>>(ARGS_P(half));
-            else              hc_apply_kernel<4, float, true, false><<<grid_p, NUM_THREADS, 0, stream>>>(ARGS_P(float));
-            #undef ARGS_P
-            cuda_check(cudaPeekAtLastError());
-        }
-        if (fusable)
-        {
-            dim3 grid_f(n_chunks_a / H, R);
-            #define ARGS_F(FN_T, Y_T) \
-                (float*) streams.data_ptr(), (const Y_T*) pend->y, pend->post, pend->comb, \
-                (const FN_T*) fn.data_ptr(), (float*) partials.data_ptr(), row_len, chunk_cols, n_chunks_a
-            #define LAUNCH_F(FN_T, Y_T) \
-                hc_apply_partials_kernel<4, 24, FN_T, Y_T><<<grid_f, 4 * NUM_THREADS_A, 0, stream>>>(ARGS_F(FN_T, Y_T));
-            if (fn_half) { if (pend->y_half) { LAUNCH_F(half, half) } else { LAUNCH_F(half, float) } }
-            else         { if (pend->y_half) { LAUNCH_F(float, half) } else { LAUNCH_F(float, float) } }
-            #undef LAUNCH_F
-            #undef ARGS_F
-        }
-        else
-        {
-            launch_partials(std::integral_constant<int, 24>{});
-        }
-        cuda_check(cudaPeekAtLastError());
-        float* post_p = (float*) post->data_ptr();
-        float* comb_p = (float*) comb->data_ptr();
-        if (nrm)
-        {
-            // One block per row covering all D columns
-            const int chunk_cols_c_n = ((D + 3) / 4) * 4;
-            hc_mix_finalize_kernel<4, 24, false, true, true><<<dim3(1, R), NUM_THREADS, 0, stream>>>
-            (
-                (const float*) streams.data_ptr(), (const float*) partials.data_ptr(),
-                (const float*) base.data_ptr(), (const float*) scale.data_ptr(),
-                post_p, comb_p, collapsed.data_ptr(),
-                D, n_chunks_a, chunk_cols_c_n, rms_eps, hc_eps, sinkhorn_iters, pre_in, pre_out, carry, post_eps, *nrm
-            );
-        }
-        else
-            hc_mix_finalize_kernel<4, 24, false, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, comb_p));
-        cuda_check(cudaPeekAtLastError());
-        return;
-    }
-    if (nocomb)
-    {
-        launch_partials(std::integral_constant<int, 8>{});
-        cuda_check(cudaPeekAtLastError());
-        float* post_p = (float*) post->data_ptr();
-        if (half_out)
-            hc_mix_finalize_kernel<4, 8, false, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, nullptr));
-        else
-            hc_mix_finalize_kernel<4, 8, false, false><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, nullptr));
-    }
-    else if (!head)
-    {
-        launch_partials(std::integral_constant<int, 24>{});
-        cuda_check(cudaPeekAtLastError());
-        float* post_p = (float*) post->data_ptr();
-        float* comb_p = (float*) comb->data_ptr();
-        if (half_out)
-            hc_mix_finalize_kernel<4, 24, false, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, comb_p));
-        else
-            hc_mix_finalize_kernel<4, 24, false, false><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(post_p, comb_p));
+        hc_mix_launch_h<2>(
+            streams, fn, base, scale, rms_eps, hc_eps, sinkhorn_iters, partials, post, comb, collapsed,
+            stream, head, nocomb, fn_half, half_out, R, D, row_len, n_chunks_a, chunk_cols, n_chunks_c, chunk_cols_c,
+            pend, nrm, pre_in, pre_out, carry, post_eps, transpose_comb);
     }
     else
     {
-        launch_partials(std::integral_constant<int, 4>{});
-        cuda_check(cudaPeekAtLastError());
-        if (half_out)
-            hc_mix_finalize_kernel<4, 4, true, true><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(nullptr, nullptr));
-        else
-            hc_mix_finalize_kernel<4, 4, true, false><<<grid_c, NUM_THREADS, 0, stream>>>(ARGS_C(nullptr, nullptr));
+        hc_mix_launch_h<4>(
+            streams, fn, base, scale, rms_eps, hc_eps, sinkhorn_iters, partials, post, comb, collapsed,
+            stream, head, nocomb, fn_half, half_out, R, D, row_len, n_chunks_a, chunk_cols, n_chunks_c, chunk_cols_c,
+            pend, nrm, pre_in, pre_out, carry, post_eps, transpose_comb);
     }
-    #undef ARGS_A
-    #undef ARGS_C
-    cuda_check(cudaPeekAtLastError());
 }
 
 int hc_mix_num_chunks(int R, int row_len)
@@ -1945,7 +2026,8 @@ void hc_mix
     at::Tensor partials,                 // (R, chunks, M + 1) float workspace
     at::Tensor post,                     // (R, H) float out
     at::Tensor comb,                     // (R, H, H) float out
-    at::Tensor collapsed                 // (R, D) float or half out
+    at::Tensor collapsed,                // (R, D) float or half out
+    bool transpose_comb
 )
 {
     hc_mix_launch
@@ -1961,7 +2043,14 @@ void hc_mix
         &post,
         &comb,
         collapsed,
-        nullptr
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+        0.0f,
+        transpose_comb
     );
 }
 
@@ -2056,7 +2145,7 @@ void hc_mix_carry
 // output, run inside the finalize (norm_w may be none for an unweighted norm). collapsed is always written
 void hc_mix_fused
 (
-    at::Tensor x,                        // (R, 4, D) float, updated in place by the pending apply
+    at::Tensor x,                        // (R, H, D) float, updated in place by the pending apply
     const c10::optional<at::Tensor>& y,
     const c10::optional<at::Tensor>& post_a,
     const c10::optional<at::Tensor>& comb_a,
@@ -2074,12 +2163,15 @@ void hc_mix_fused
     const c10::optional<at::Tensor>& norm_y,
     double norm_eps,
     double norm_bias,
-    double norm_scale
+    double norm_scale,
+    bool transpose_comb
 )
 {
     TORCH_CHECK_DTYPE(x, kFloat);
-    TORCH_CHECK(x.dim() == 3 && x.size(1) == 4 && x.is_contiguous(), "hc_mix_fused: x must be (R, 4, D) contiguous");
+    TORCH_CHECK(x.dim() == 3 && (x.size(1) == 2 || x.size(1) == 4) && x.is_contiguous(),
+                "hc_mix_fused: x must be (R, 2|4, D) contiguous");
     const int R = x.size(0);
+    const int H = x.size(1);
     const int D = x.size(2);
 
     HcPendingApply pend {};
@@ -2091,8 +2183,8 @@ void hc_mix_fused
         TORCH_CHECK_DTYPE(comb_a.value(), kFloat);
         TORCH_CHECK(y->is_contiguous() && post_a->is_contiguous() && comb_a->is_contiguous(), "hc_mix_fused: contiguous inputs required");
         TORCH_CHECK(y->size(0) == R && y->size(-1) == D && y->numel() == (int64_t) R * D &&
-                    post_a->size(0) == R && post_a->numel() == (int64_t) R * 4 &&
-                    comb_a->size(0) == R && comb_a->numel() == (int64_t) R * 16, "hc_mix_fused: shapes");
+                    post_a->size(0) == R && post_a->numel() == (int64_t) R * H &&
+                    comb_a->size(0) == R && comb_a->numel() == (int64_t) R * H * H, "hc_mix_fused: shapes");
         const bool y_half = y->dtype() == at::kHalf;
         if (!y_half) TORCH_CHECK_DTYPE(y.value(), kFloat);
         pend = { y->data_ptr(), y_half, (const float*) post_a->data_ptr(), (const float*) comb_a->data_ptr() };
@@ -2119,7 +2211,7 @@ void hc_mix_fused
     }
 
     hc_mix_launch(x, fn, base, scale, (float) rms_eps, (float) hc_eps, (int) sinkhorn_iters,
-                  partials, &post, &comb, collapsed, nullptr, pend_p, nrm_p);
+                  partials, &post, &comb, collapsed, nullptr, pend_p, nrm_p, nullptr, nullptr, 0, 0.0f, transpose_comb);
 }
 
 void hc_head
@@ -2172,7 +2264,7 @@ void hc_apply
     int R = x.size(0);
     int H = x.size(1);
     int D = x.size(2);
-    TORCH_CHECK(H == 4, "hc_apply: H = 4 only");
+    TORCH_CHECK(H == 2 || H == 4, "hc_apply: H = 2 or 4 only");
     TORCH_CHECK(D % 4 == 0, "hc_apply: dims");
     TORCH_CHECK(y.size(0) == R && y.size(-1) == D && y.numel() == (int64_t) R * D, "hc_apply: y shape");
     TORCH_CHECK(post.size(0) == R && post.numel() == (int64_t) R * H, "hc_apply: gate shapes");
@@ -2208,12 +2300,20 @@ void hc_apply
     #define ARGS(Y_T) \
         (float*) x.data_ptr(), (const Y_T*) y.data_ptr(), \
         (const float*) post.data_ptr(), comb_p, wn_p, xw_p, D, chunk_cols
-    #define LAUNCH(Y_T) \
-        if (comb_p)      hc_apply_kernel<4, Y_T, true, false><<<grid, NUM_THREADS, 0, stream>>>(ARGS(Y_T)); \
-        else if (xw_p)   hc_apply_kernel<4, Y_T, false, true><<<grid, NUM_THREADS, 0, stream>>>(ARGS(Y_T)); \
-        else           { hc_apply_kernel<4, Y_T, false, false><<<grid, NUM_THREADS, 0, stream>>>(ARGS(Y_T)); }
-    if (y.dtype() == at::kHalf) { LAUNCH(half) }
-    else                        { LAUNCH(float) }
+    #define LAUNCH(H_, Y_T) \
+        if (comb_p)      hc_apply_kernel<H_, Y_T, true, false><<<grid, NUM_THREADS, 0, stream>>>(ARGS(Y_T)); \
+        else if (xw_p)   hc_apply_kernel<H_, Y_T, false, true><<<grid, NUM_THREADS, 0, stream>>>(ARGS(Y_T)); \
+        else           { hc_apply_kernel<H_, Y_T, false, false><<<grid, NUM_THREADS, 0, stream>>>(ARGS(Y_T)); }
+    if (H == 2)
+    {
+        if (y.dtype() == at::kHalf) { LAUNCH(2, half) }
+        else                        { LAUNCH(2, float) }
+    }
+    else
+    {
+        if (y.dtype() == at::kHalf) { LAUNCH(4, half) }
+        else                        { LAUNCH(4, float) }
+    }
     #undef LAUNCH
     #undef ARGS
     cuda_check(cudaPeekAtLastError());
@@ -2451,3 +2551,352 @@ void gr_mix
     #undef ARGS
     cuda_check(cudaPeekAtLastError());
 }
+
+// ----------------------------------------------------------------------------
+// Direct-upx FP16 Tensor-Core GatedResidual mix for sm_80+ (R = 9..256)
+// Eliminates Triton 8-block SM underutilization and per-call upx_h transpose.
+// ----------------------------------------------------------------------------
+
+#if !defined(USE_ROCM)
+
+template <bool HAS_APPLY, bool Y_F32>
+__global__ void __launch_bounds__(256)
+gr_mix_norm_apply_kernel(
+    float* __restrict__ s3,
+    const void* __restrict__ y_prev,
+    const float* __restrict__ post_prev,
+    const half* __restrict__ w_h,
+    half* __restrict__ xw_out,
+    const int R,
+    const int H,
+    const int D,
+    const float eps
+)
+{
+    const int bid = blockIdx.x;
+    const int r = bid / H;
+    const int h = bid - r * H;
+    if (r >= R) return;
+
+    const int tid = threadIdx.x;
+    const int n_vec = D >> 2;
+    float* s_row = s3 + (int64_t)bid * D;
+    const half* w_row = w_h + (int64_t)h * D;
+    half* xw_row = xw_out + (int64_t)bid * D;
+    const float p_prev = HAS_APPLY ? post_prev[bid] : 0.0f;
+
+    float4 reg[4];
+    float ss = 0.0f;
+    const bool fits_reg = (n_vec <= 1024);
+
+    if (fits_reg) {
+        int iter = 0;
+        for (int v = tid; v < n_vec; v += 256, ++iter) {
+            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+            if constexpr (HAS_APPLY) {
+                float4 yv;
+                if constexpr (Y_F32) {
+                    yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (int64_t)r * D + (v << 2));
+                } else {
+                    const half* yp = reinterpret_cast<const half*>(y_prev) + (int64_t)r * D + (v << 2);
+                    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(yp));
+                    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(yp + 2));
+                    yv = make_float4(f01.x, f01.y, f23.x, f23.y);
+                }
+                sv.x += p_prev * yv.x;
+                sv.y += p_prev * yv.y;
+                sv.z += p_prev * yv.z;
+                sv.w += p_prev * yv.w;
+                *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
+            }
+            reg[iter] = sv;
+            ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
+        }
+    } else {
+        for (int v = tid; v < n_vec; v += 256) {
+            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+            if constexpr (HAS_APPLY) {
+                float4 yv;
+                if constexpr (Y_F32) {
+                    yv = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(y_prev) + (int64_t)r * D + (v << 2));
+                } else {
+                    const half* yp = reinterpret_cast<const half*>(y_prev) + (int64_t)r * D + (v << 2);
+                    float2 f01 = __half22float2(*reinterpret_cast<const half2*>(yp));
+                    float2 f23 = __half22float2(*reinterpret_cast<const half2*>(yp + 2));
+                    yv = make_float4(f01.x, f01.y, f23.x, f23.y);
+                }
+                sv.x += p_prev * yv.x;
+                sv.y += p_prev * yv.y;
+                sv.z += p_prev * yv.z;
+                sv.w += p_prev * yv.w;
+                *reinterpret_cast<float4*>(s_row + (v << 2)) = sv;
+            }
+            ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1)
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    __shared__ float smem_ss[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) smem_ss[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = smem_ss[0] + smem_ss[1] + smem_ss[2] + smem_ss[3]
+                  + smem_ss[4] + smem_ss[5] + smem_ss[6] + smem_ss[7];
+        smem_ss[0] = rsqrtf(tot / (float)D + eps) / (float)H;
+    }
+    __syncthreads();
+    const float scale = smem_ss[0];
+
+    if (fits_reg) {
+        int iter = 0;
+        for (int v = tid; v < n_vec; v += 256, ++iter) {
+            float4 sv = reg[iter];
+            const half* wp = w_row + (v << 2);
+            float2 w01 = __half22float2(*reinterpret_cast<const half2*>(wp));
+            float2 w23 = __half22float2(*reinterpret_cast<const half2*>(wp + 2));
+            half* dst = xw_row + (v << 2);
+            *reinterpret_cast<half2*>(dst)     = __floats2half2_rn(sv.x * scale * w01.x, sv.y * scale * w01.y);
+            *reinterpret_cast<half2*>(dst + 2) = __floats2half2_rn(sv.z * scale * w23.x, sv.w * scale * w23.y);
+        }
+    } else {
+        for (int v = tid; v < n_vec; v += 256) {
+            float4 sv = *reinterpret_cast<const float4*>(s_row + (v << 2));
+            const half* wp = w_row + (v << 2);
+            float2 w01 = __half22float2(*reinterpret_cast<const half2*>(wp));
+            float2 w23 = __half22float2(*reinterpret_cast<const half2*>(wp + 2));
+            half* dst = xw_row + (v << 2);
+            *reinterpret_cast<half2*>(dst)     = __floats2half2_rn(sv.x * scale * w01.x, sv.y * scale * w01.y);
+            *reinterpret_cast<half2*>(dst + 2) = __floats2half2_rn(sv.z * scale * w23.x, sv.w * scale * w23.y);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+gr_mix_silu_post_kernel(
+    const half* __restrict__ dm,
+    half* __restrict__ t_out,
+    float* __restrict__ post_out,
+    const int R,
+    const int M,
+    const int RANK,
+    const int H
+)
+{
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    const half* dm_row = dm + (int64_t)r * M;
+    half* t_row = t_out + (int64_t)r * RANK;
+    for (int k = threadIdx.x; k < RANK; k += blockDim.x) {
+        float v = __half2float(dm_row[k]);
+        t_row[k] = __float2half(v / (1.0f + __expf(-v)));
+    }
+    if (post_out != nullptr && threadIdx.x < H) {
+        float v = __half2float(dm_row[RANK + threadIdx.x]);
+        post_out[r * H + threadIdx.x] = 2.0f / (1.0f + __expf(-v));
+    }
+}
+
+__device__ __forceinline__ void gr_mma_m16n8k16_f16(
+    float d[4], const uint32_t a[4], const uint32_t b[2]
+)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])
+    );
+#endif
+}
+
+__global__ void __launch_bounds__(128)
+gr_mix_gate_upx_kernel(
+    const half* __restrict__ t_in,
+    const half* __restrict__ upx_h,
+    const half* __restrict__ xw_in,
+    half* __restrict__ mixed_out,
+    const int R,
+    const int H,
+    const int D,
+    const int RANK
+)
+{
+    extern __shared__ half smem_raw[];
+    half* smem_A = smem_raw;
+    half* smem_B = smem_raw + 16 * RANK;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int group_id = lane_id >> 2;
+    const int tid_in_g = lane_id & 3;
+
+    const int r_base = blockIdx.y * 16;
+    const int d_warp = blockIdx.x * 32 + warp_id * 8;
+    const int dg0 = d_warp >> 2;
+    const int n_dg = D >> 2;
+
+    const int total_v8 = (16 * RANK) >> 3;
+    for (int idx = tid; idx < total_v8; idx += 128) {
+        int elem = idx << 3;
+        int lr = elem / RANK;
+        int lk = elem - lr * RANK;
+        int gr = r_base + lr;
+        uint4 v = (gr < R) ? *reinterpret_cast<const uint4*>(t_in + (int64_t)gr * RANK + lk) : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(smem_A + elem) = v;
+    }
+    __syncthreads();
+
+    float out0 = 0.0f, out1 = 0.0f, out2 = 0.0f, out3 = 0.0f;
+    const int gr0 = r_base + group_id;
+    const int gr1 = gr0 + 8;
+    const int gd0 = d_warp + 2 * tid_in_g;
+
+    const int sub_dg = lane_id >> 4;
+    const int dk = lane_id & 15;
+    half* my_B = smem_B + warp_id * 128;
+
+    for (int h = 0; h < H; ++h) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const half* upx_dg = upx_h + (((int64_t)h * n_dg + (dg0 + sub_dg)) * RANK) * 4;
+
+        for (int k0 = 0; k0 < RANK; k0 += 16) {
+            uint64_t raw = *reinterpret_cast<const uint64_t*>(upx_dg + (int64_t)(k0 + dk) * 4);
+            const half* hp = reinterpret_cast<const half*>(&raw);
+            int n_base = sub_dg * 4;
+            my_B[(n_base + 0) * 16 + dk] = hp[0];
+            my_B[(n_base + 1) * 16 + dk] = hp[1];
+            my_B[(n_base + 2) * 16 + dk] = hp[2];
+            my_B[(n_base + 3) * 16 + dk] = hp[3];
+            __syncwarp();
+
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t*>(smem_A + group_id * RANK + k0 + 2 * tid_in_g);
+            a[1] = *reinterpret_cast<const uint32_t*>(smem_A + (group_id + 8) * RANK + k0 + 2 * tid_in_g);
+            a[2] = *reinterpret_cast<const uint32_t*>(smem_A + group_id * RANK + k0 + 2 * tid_in_g + 8);
+            a[3] = *reinterpret_cast<const uint32_t*>(smem_A + (group_id + 8) * RANK + k0 + 2 * tid_in_g + 8);
+
+            uint32_t b[2];
+            b[0] = *reinterpret_cast<const uint32_t*>(my_B + group_id * 16 + 2 * tid_in_g);
+            b[1] = *reinterpret_cast<const uint32_t*>(my_B + group_id * 16 + 2 * tid_in_g + 8);
+
+            gr_mma_m16n8k16_f16(acc, a, b);
+            __syncwarp();
+        }
+
+        if (gr0 < R) {
+            float2 x01 = __half22float2(*reinterpret_cast<const half2*>(xw_in + ((int64_t)gr0 * H + h) * D + gd0));
+            out0 += (1.0f / (1.0f + __expf(-acc[0]))) * x01.x;
+            out1 += (1.0f / (1.0f + __expf(-acc[1]))) * x01.y;
+        }
+        if (gr1 < R) {
+            float2 x23 = __half22float2(*reinterpret_cast<const half2*>(xw_in + ((int64_t)gr1 * H + h) * D + gd0));
+            out2 += (1.0f / (1.0f + __expf(-acc[2]))) * x23.x;
+            out3 += (1.0f / (1.0f + __expf(-acc[3]))) * x23.y;
+        }
+    }
+
+    if (gr0 < R) {
+        *reinterpret_cast<half2*>(mixed_out + (int64_t)gr0 * D + gd0) = __floats2half2_rn(out0, out1);
+    }
+    if (gr1 < R) {
+        *reinterpret_cast<half2*>(mixed_out + (int64_t)gr1 * D + gd0) = __floats2half2_rn(out2, out3);
+    }
+}
+
+void gr_mix_norm_apply(
+    at::Tensor s3,
+    const c10::optional<at::Tensor>& y_prev,
+    const c10::optional<at::Tensor>& post_prev,
+    const at::Tensor& w_h,
+    at::Tensor xw_out,
+    double eps
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(s3.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int R = (int)s3.size(0);
+    int H = (int)s3.size(1);
+    int D = (int)s3.size(2);
+    int blocks = R * H;
+    if (blocks == 0) return;
+    TORCH_CHECK((D & 3) == 0, "gr_mix_norm_apply: D must be a multiple of 4");
+    bool has_apply = y_prev.has_value() && y_prev->defined();
+    TORCH_CHECK(has_apply == (post_prev.has_value() && post_prev->defined()), "gr_mix_norm_apply: y_prev/post_prev mismatch");
+    const half* wp = (const half*)w_h.data_ptr();
+    half* xwp = (half*)xw_out.data_ptr();
+    if (!has_apply) {
+        gr_mix_norm_apply_kernel<false, false><<<blocks, 256, 0, stream>>>(
+            (float*)s3.data_ptr(), nullptr, nullptr, wp, xwp, R, H, D, (float)eps);
+    } else if (y_prev->dtype() == at::kFloat) {
+        gr_mix_norm_apply_kernel<true, true><<<blocks, 256, 0, stream>>>(
+            (float*)s3.data_ptr(), y_prev->data_ptr(), (const float*)post_prev->data_ptr(),
+            wp, xwp, R, H, D, (float)eps);
+    } else {
+        gr_mix_norm_apply_kernel<true, false><<<blocks, 256, 0, stream>>>(
+            (float*)s3.data_ptr(), y_prev->data_ptr(), (const float*)post_prev->data_ptr(),
+            wp, xwp, R, H, D, (float)eps);
+    }
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gr_mix_silu_post(
+    const at::Tensor& dm,
+    at::Tensor t_out,
+    c10::optional<at::Tensor> post_out,
+    int64_t H
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(dm.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int R = (int)dm.size(0);
+    int M = (int)dm.size(1);
+    int RANK = (int)t_out.size(1);
+    if (R == 0) return;
+    float* pp = (post_out.has_value() && post_out->defined()) ? (float*)post_out->data_ptr() : nullptr;
+    gr_mix_silu_post_kernel<<<R, 256, 0, stream>>>(
+        (const half*)dm.data_ptr(), (half*)t_out.data_ptr(), pp, R, M, RANK, (int)H);
+    cuda_check(cudaPeekAtLastError());
+}
+
+void gr_mix_gate_upx(
+    const at::Tensor& t_in,
+    const at::Tensor& upx_h,
+    const at::Tensor& xw_in,
+    at::Tensor mixed_out
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(t_in.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int R = (int)t_in.size(0);
+    int RANK = (int)t_in.size(1);
+    int H = (int)upx_h.size(0);
+    int D = (int)mixed_out.size(1);
+    if (R == 0) return;
+    TORCH_CHECK((D & 31) == 0 && (RANK & 15) == 0, "gr_mix_gate_upx: D%32==0 and RANK%16==0 required");
+    dim3 grid(D / 32, (R + 15) / 16);
+    size_t smem_bytes = (size_t)(16 * RANK + 512) * sizeof(half);
+    gr_mix_gate_upx_kernel<<<grid, 128, smem_bytes, stream>>>(
+        (const half*)t_in.data_ptr(), (const half*)upx_h.data_ptr(),
+        (const half*)xw_in.data_ptr(), (half*)mixed_out.data_ptr(),
+        R, H, D, RANK);
+    cuda_check(cudaPeekAtLastError());
+}
+
+#else
+
+void gr_mix_norm_apply(at::Tensor, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const at::Tensor&, at::Tensor, double) {
+    TORCH_CHECK(false, "gr_mix_norm_apply is CUDA-only");
+}
+void gr_mix_silu_post(const at::Tensor&, at::Tensor, c10::optional<at::Tensor>, int64_t) {
+    TORCH_CHECK(false, "gr_mix_silu_post is CUDA-only");
+}
+void gr_mix_gate_upx(const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor) {
+    TORCH_CHECK(false, "gr_mix_gate_upx is CUDA-only");
+}
+
+#endif
