@@ -22,7 +22,14 @@ def parse_pattern(pattern):
             raise ValueError(ch)
     return specs
 
-def config_from_params(params):
+def _mtp_shortcut_enabled(params, native_keys = None):
+    if params.get("mtp") is not None and "shortcut_moe" in params["mtp"]:
+        return bool(params["mtp"]["shortcut_moe"])
+    if native_keys is not None:
+        return any(k.startswith("mtp_layers.") and "shortcut_moe" in k for k in native_keys)
+    return False
+
+def config_from_params(params, native_keys = None):
     v = dict(params["vision_encoder"])
     v["rms_norm_eps"] = 1e-5
     tc = {
@@ -64,7 +71,9 @@ def config_from_params(params):
         "mtp_num_hidden_layers": params["mtp"]["n_layers"] if params.get("mtp") else 0,
         "mtp_depth": params["mtp"]["depth"] if params.get("mtp") else 3,
         "mtp_is_moe": params["mtp"].get("is_moe", True) if params.get("mtp") else True,
-        "mtp_shortcut_moe": params["mtp"].get("shortcut_moe", True) if params.get("mtp") else True,
+        # The shortcut MoE reader/pre-norm only exists when the checkpoint carries the tensors
+        # (mtp_layers.*.ffn.shortcut_moe_*); params.json may omit the flag. Absence means no shortcut.
+        "mtp_shortcut_moe": (_mtp_shortcut_enabled(params, native_keys)) if params.get("mtp") else False,
         "mtp_dsa_topk": params["mtp"]["dsa"]["topk"] if params.get("mtp") else params["dsa"]["topk"],
         "mtp_dsa_n_heads": params["mtp"]["dsa"]["n_heads"] if params.get("mtp") else params["dsa"]["n_heads"],
         "mtp_dsa_head_dim": params["mtp"]["dsa"]["head_dim"] if params.get("mtp") else params["dsa"]["head_dim"],
@@ -217,16 +226,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     params = json.load(open(src/"params.json"))
     specs = parse_pattern(params["hybrid_layer_pattern"])
-    cfg = config_from_params(params)
-    (out/"config.json").write_text(json.dumps(cfg, indent=2))
-    (out/"preprocessor_config.json").write_text(json.dumps({
-        "image_mean": [0.48145466, 0.4578275, 0.40821073],
-        "image_std": [0.26862954, 0.26130258, 0.27577711],
-        "patch_size": params["vision_encoder"]["patch_size"],
-        "resample": 3, "rescale_factor": 1.0/255.0,
-        "size": {"longest_edge": params["vision_encoder"].get("max_image_size", 1540)}
-    }, indent=2))
-    # collect native keys
+    # collect native keys first: config flags can depend on which tensors actually exist
     native = []
     idx_path = src/"consolidated.safetensors.index.json"
     if idx_path.exists():
@@ -238,6 +238,15 @@ def main():
                 hl = struct.unpack("<Q", fh.read(8))[0]
                 hdr = json.loads(fh.read(hl))
             native += [k for k in hdr if k != "__metadata__"]
+    cfg = config_from_params(params, native)
+    (out/"config.json").write_text(json.dumps(cfg, indent=2))
+    (out/"preprocessor_config.json").write_text(json.dumps({
+        "image_mean": [0.48145466, 0.4578275, 0.40821073],
+        "image_std": [0.26862954, 0.26130258, 0.27577711],
+        "patch_size": params["vision_encoder"]["patch_size"],
+        "resample": 3, "rescale_factor": 1.0/255.0,
+        "size": {"longest_edge": params["vision_encoder"].get("max_image_size", 1540)}
+    }, indent=2))
     aliases = {}
     unmapped = []
     for k in native:

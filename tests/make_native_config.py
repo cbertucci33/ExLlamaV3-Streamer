@@ -15,6 +15,16 @@ if not (src / "params.json").is_file():
 if tmp.exists(): shutil.rmtree(tmp)
 tmp.mkdir(parents=True)
 params = json.load(open(src/"params.json"))
+_idx = src/"consolidated.safetensors.index.json"
+if _idx.exists():
+    native_keys = list(json.load(open(_idx))["weight_map"].keys())
+else:
+    import struct
+    native_keys = []
+    for _f in sorted(glob.glob(str(src/"*.safetensors"))):
+        with open(_f, "rb") as _fh:
+            _hl = struct.unpack("<Q", _fh.read(8))[0]
+            native_keys += [k for k in json.loads(_fh.read(_hl)) if k != "__metadata__"]
 def conv():
     tc = {
         "model_type": "nemochonk_text",
@@ -55,7 +65,10 @@ def conv():
         "mtp_num_hidden_layers": params["mtp"]["n_layers"] if params.get("mtp") else 0,
         "mtp_depth": params["mtp"]["depth"],
         "mtp_is_moe": params["mtp"]["is_moe"],
-        "mtp_shortcut_moe": params["mtp"].get("shortcut_moe", True),
+        "mtp_shortcut_moe": params["mtp"].get(
+            "shortcut_moe",
+            any(k.startswith("mtp_layers.") and "shortcut_moe" in k for k in native_keys),
+        ),
         "mtp_dsa_topk": params["mtp"]["dsa"]["topk"],
         "mtp_dsa_n_heads": params["mtp"]["dsa"]["n_heads"],
         "mtp_dsa_head_dim": params["mtp"]["dsa"]["head_dim"],
